@@ -1,0 +1,7 @@
+{
+  "team": "development",
+  "lead": { "folder": "electra", "name": "Electra", "instructions": "electra.md", "apt": ["python3"], "class": "lead-code" },
+  "members": [
+    { "folder": "daedalus", "name": "Daedalus", "instructions": "daedalus.md", "apt": ["python3"], "class": "doer-code" }
+  ]
+}

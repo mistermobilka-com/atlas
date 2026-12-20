@@ -1,0 +1,7 @@
+{
+  "team": "research",
+  "lead": { "folder": "maia", "name": "Maia", "instructions": "maia.md", "class": "lead" },
+  "members": [
+    { "folder": "zetetes", "name": "Zetetes", "instructions": "zetetes.md", "class": "doer" }
+  ]
+}

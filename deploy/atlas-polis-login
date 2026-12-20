@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+"""Credentials for poleis. The owner enters them; agents only ever get them through the OneCLI gateway.
+
+  atlas-polis-login github                  OWNER, once: sign in to GitHub with a device code. The sign-in is kept
+                                            in ATLAS_GITHUB_TOKEN_FILE (default /root/.config/atlas/github-token,
+                                            root only, 0600) and every polis that names repositories gets access
+                                            to them at once
+  atlas-polis-login grant-github <polis>    AI or owner: give the polis' Archon the repositories named in its
+                                            description and clone them, from the kept sign-in. Nobody sees it
+  atlas-polis-login create-repo <owner>/<name>
+                                            AI or owner: create an empty private repository (with a first commit)
+                                            under the signed-in account or under an organisation it may create
+                                            repositories in (for a polis that starts a new project)
+  atlas-polis-login forget-github           delete the kept sign-in (agents keep what was already granted;
+                                            revoke everything on GitHub: Settings → Applications → GitHub CLI)
+  atlas-polis-login secret <polis> <role>   OWNER: a sign-in for any outside service (hidden input): host, kind
+                                            (basic / bearer / header:<name>), value; given to that one agent, for
+                                            that one host
+  atlas-polis-login prs                     timer (atlas-prs.timer) or anyone: write the open pull requests of all
+                                            polis repositories to <repo>/data/open-prs.json — number, title,
+                                            branch, author, checks, link. No token or secret goes into that file
+
+Run as root. The commands marked OWNER read from the owner's terminal: ssh -t root@<server> atlas-polis-login …
+
+What happens to a secret: it is typed (or issued by GitHub) inside this process, written to a file on a memory
+filesystem that only the NanoClaw user can read, handed to `onecli secrets create --file`, and the file is removed.
+It is never printed and never put on a command line. The kept GitHub sign-in is the one exception to "nowhere but
+the gateway": it is what lets an AI add a polis with repositories without the owner. Its file is read only by this
+script; an AI running it must never print, copy or read that file in any other way.
+
+The gateway uses a GitHub sign-in only for https://github.com/<owner>/<repo>.git/* and
+https://api.github.com/repos/<owner>/<repo>/* of the repositories in the description, and only for the Archon.
+Repeating a command replaces the stored secret.
+
+Settings (environment, or KEY=VALUE lines in /etc/atlas/atlas.env when that file belongs to root):
+
+  ATLAS_REPO                the NanoClaw checkout (needed when this script is installed outside it)
+  ATLAS_USER                the user NanoClaw runs as (default: the owner of ATLAS_REPO)
+  ATLAS_POLEIS              where project folders live (default: <ATLAS_REPO>/../poleis)
+  ATLAS_GITHUB_TOKEN_FILE   the kept GitHub sign-in (default: /root/.config/atlas/github-token)
+  ATLAS_GIT_NAME            the name on the agents' commits (default: Atlas Agent)
+  ATLAS_GIT_EMAIL           the e-mail on the agents' commits (default: atlas-agent@noreply.invalid; a GitHub
+                            noreply address of a bot or of the owner links the commits to that account)
+  ATLAS_PRS_FILE            where `prs` writes (default: <ATLAS_REPO>/data/open-prs.json)
+"""
+import base64, getpass, json, os, pwd, re, shutil, signal, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+REPO_NAME = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
+SAMPLES = {'example'}
+PRE_PUSH = """#!/bin/sh
+# Atlas: the Archon works through branches and pull requests; the owner merges into the main branch.
+while read local_ref local_sha remote_ref remote_sha; do
+  case "$remote_ref" in
+    refs/heads/main|refs/heads/master) echo "push to $remote_ref refused: push a branch and open a pull request" >&2; exit 1 ;;
+  esac
+done
+exit 0
+"""
+# git asks this helper for the password; it reads the file whose path is in the environment, never in argv.
+CREDENTIAL_HELPER = '!f() { echo username=x-access-token; printf "password="; cat "$ATLAS_GH_TOKEN_FILE"; echo; }; f'
+
+
+def read_config():
+    """ATLAS_* settings: the environment first, then the KEY=VALUE file ATLAS_CONFIG (default /etc/atlas/atlas.env),
+    used only when it belongs to root and only root can write it."""
+    values = {}
+    path = os.environ.get('ATLAS_CONFIG', '/etc/atlas/atlas.env')
+    try:
+        st = os.stat(path)
+        if st.st_uid == 0 and not st.st_mode & 0o022:
+            with open(path, encoding='utf-8') as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith('#') and '=' in line:
+                        key, value = line.split('=', 1)
+                        values[key.strip()] = value.strip().strip('"\'')
+    except OSError:
+        pass
+    values.update({k: v for k, v in os.environ.items() if k.startswith('ATLAS_') and v})
+    return values
+
+
+CFG = read_config()
+
+
+def find_repo():
+    if CFG.get('ATLAS_REPO'):
+        return os.path.abspath(CFG['ATLAS_REPO'])
+    candidate = os.path.dirname(HERE)
+    if os.path.isfile(os.path.join(candidate, 'package.json')) and os.path.isdir(os.path.join(candidate, 'deploy')):
+        return candidate
+    sys.exit('cannot find the NanoClaw checkout: set ATLAS_REPO (in the environment or /etc/atlas/atlas.env)')
+
+
+class Settings:
+    def __init__(self):
+        self.REPO = find_repo()
+        self.USER = pwd.getpwnam(CFG.get('ATLAS_USER') or pwd.getpwuid(os.stat(self.REPO).st_uid).pw_name)
+        self.HOME = self.USER.pw_dir
+        self.TEMPLATES = os.path.join(self.REPO, 'deploy', 'polis-templates')
+        self.POLEIS = os.path.abspath(CFG.get('ATLAS_POLEIS') or os.path.join(os.path.dirname(self.REPO), 'poleis'))
+        runtime = f'/run/user/{self.USER.pw_uid}'
+        self.RUNTIME = runtime if os.path.isdir(runtime) else '/dev/shm'
+        self.TOKEN_FILE = CFG.get('ATLAS_GITHUB_TOKEN_FILE') or '/root/.config/atlas/github-token'
+        self.GIT_NAME = CFG.get('ATLAS_GIT_NAME') or 'Atlas Agent'
+        self.GIT_EMAIL = CFG.get('ATLAS_GIT_EMAIL') or 'atlas-agent@noreply.invalid'
+        self.PRS_FILE = CFG.get('ATLAS_PRS_FILE') or os.path.join(self.REPO, 'data', 'open-prs.json')
+        self.BASE_ENV = {'HOME': self.HOME, 'XDG_RUNTIME_DIR': runtime, 'NANOCLAW_NO_DIAGNOSTICS': '1',
+                         'LANG': 'C.UTF-8', 'TERM': os.environ.get('TERM', 'xterm'),
+                         'PATH': f'{self.HOME}/.local/bin:{self.HOME}/bin:/usr/local/bin:/usr/bin:/bin'}
+
+
+S = None
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def as_user(args, env=None, cwd=None, interactive=False, check=True):
+    """Run a command as the NanoClaw user. Output is captured unless the command talks to the terminal."""
+    command = ['runuser', '-u', S.USER.pw_name, '--', 'env', '-i',
+               *[f'{k}={v}' for k, v in {**S.BASE_ENV, **(env or {})}.items()], *args]
+    if interactive:
+        return subprocess.run(command, cwd=cwd or S.REPO).returncode
+    done = subprocess.run(command, cwd=cwd or S.REPO, capture_output=True, text=True)
+    if check and done.returncode != 0:
+        # stderr of these tools never carries a secret: values go in through files only.
+        sys.exit(f'failed: {" ".join(args[:3])} …: {(done.stderr or done.stdout).strip()[:400]}')
+    return done.stdout
+
+
+def private_dir():
+    path = tempfile.mkdtemp(prefix='atlas-login.', dir=S.RUNTIME)
+    os.chown(path, S.USER.pw_uid, S.USER.pw_gid)
+    os.chmod(path, 0o700)
+    return path
+
+
+def secret_file(folder, name, value):
+    path = os.path.join(folder, name)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w') as out:
+        out.write(value)
+    os.chown(path, S.USER.pw_uid, S.USER.pw_gid)
+    return path
+
+
+def rows(text):
+    data = json.loads(text)
+    if isinstance(data, dict):
+        data = data.get('data') or data.get('secrets') or data.get('agents') or []
+    return data
+
+
+def descriptions():
+    return sorted(f[:-5] for f in os.listdir(S.TEMPLATES) if f.endswith('.json') and f[:-5] not in SAMPLES)
+
+
+def load(polis):
+    path = os.path.join(S.TEMPLATES, f'{polis}.json')
+    if polis in SAMPLES or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,40}', polis) or not os.path.isfile(path):
+        sys.exit(f'no such polis description: {polis}')
+    return json.load(open(path, encoding='utf-8'))
+
+
+def group_id(folder):
+    for group in json.loads(as_user(['ncl', 'groups', 'list', '--json']))['data']:
+        if group['folder'] == folder:
+            return group['id'], group['name']
+    sys.exit(f'the agent "{folder}" does not exist: create the polis first')
+
+
+def gateway_agent(folder):
+    """The OneCLI agent of an agent group; created when the group has never started a container yet."""
+    identifier, name = group_id(folder)
+    for _attempt in range(2):
+        # --fields keeps the agents' own access tokens out of the output.
+        for agent in rows(as_user(['onecli', 'agents', 'list', '--fields', 'id,identifier,name'])):
+            if agent.get('identifier') == identifier:
+                return agent['id']
+        as_user(['onecli', 'agents', 'create', '--name', name, '--identifier', identifier])
+    sys.exit(f'the gateway has no agent for {folder} and would not create one')
+
+
+def put_secret(name, value_path, host, path_pattern, header, value_format, agent):
+    for secret in rows(as_user(['onecli', 'secrets', 'list'])):
+        if secret.get('name') == name:
+            as_user(['onecli', 'secrets', 'delete', '--id', secret['id']])
+    args = ['onecli', 'secrets', 'create', '--name', name, '--type', 'generic', '--file', value_path,
+            '--host-pattern', host, '--header-name', header, '--value-format', value_format]
+    if path_pattern:
+        args += ['--path-pattern', path_pattern]
+    as_user(args)
+    created = [s for s in rows(as_user(['onecli', 'secrets', 'list'])) if s.get('name') == name]
+    if len(created) != 1:
+        sys.exit(f'the gateway did not keep the secret "{name}"')
+    as_user(['onecli', 'agents', 'grants', 'attach-secret', '--id', agent, '--secret-id', created[0]['id']])
+
+
+def need_terminal():
+    if not sys.stdin.isatty():
+        sys.exit('this command reads from the owner\'s terminal: ssh -t root@<server> atlas-polis-login … (the -t matters)')
+
+
+# ── GitHub ──
+
+def read_token():
+    if not os.path.exists(S.TOKEN_FILE):
+        sys.exit('no kept GitHub sign-in: the owner runs `atlas-polis-login github` once')
+    st = os.stat(S.TOKEN_FILE)
+    if st.st_uid != 0 or st.st_mode & 0o077:
+        sys.exit(f'{S.TOKEN_FILE} must belong to root with mode 0600; not using it')
+    return open(S.TOKEN_FILE).read().strip()
+
+
+def github_request(token, path, body=None, method=None):
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(f'https://api.github.com/{path}', data=data, method=method, headers={
+        'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json', 'User-Agent': 'atlas-polis',
+        **({'Content-Type': 'application/json'} if data else {})})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as err:
+        return {'_status': err.code}
+    except (urllib.error.URLError, OSError):
+        return {'_status': 'unreachable'}
+
+
+def github_get(token, path):
+    return github_request(token, path)
+
+
+def github_login():
+    need_terminal()
+    if not shutil.which('gh'):
+        sys.exit('the GitHub CLI (gh) is not installed on the server: install it first (https://cli.github.com)')
+    work = private_dir()
+    try:
+        # gh may offer to set itself up as git's credential helper: that goes into a throwaway git config too.
+        gh_env = {'GH_CONFIG_DIR': os.path.join(work, 'gh'), 'GIT_CONFIG_GLOBAL': secret_file(work, 'gitconfig', ''),
+                  'NO_COLOR': '1'}
+        say('GitHub sign-in, once for all projects. An 8-character code will appear now.')
+        say('Open https://github.com/login/device on your computer, enter the code and confirm access.')
+        say('Answer the questions with Enter. No browser will open on the server: that is normal.\n')
+        if as_user(['gh', 'auth', 'login', '--hostname', 'github.com', '--git-protocol', 'https', '--web'],
+                   env=gh_env, interactive=True) != 0:
+            sys.exit('GitHub sign-in was not completed. Nothing saved.')
+        token = as_user(['gh', 'auth', 'token', '--hostname', 'github.com'], env=gh_env).strip()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    if not token:
+        sys.exit('GitHub gave no token. Nothing saved.')
+    who = github_get(token, 'user').get('login')
+    if not who:
+        sys.exit('GitHub did not accept the issued sign-in. Nothing saved.')
+    os.makedirs(os.path.dirname(S.TOKEN_FILE), mode=0o700, exist_ok=True)
+    os.chmod(os.path.dirname(S.TOKEN_FILE), 0o700)
+    fd = os.open(S.TOKEN_FILE + '.new', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as out:
+        out.write(token + '\n')
+    os.replace(S.TOKEN_FILE + '.new', S.TOKEN_FILE)
+    del token
+    say(f'Sign-in saved on the server (root only): account {who}.')
+    for name in descriptions():
+        if load(name).get('repos') and os.path.isdir(os.path.join(S.REPO, 'groups', f'{name}-archon')):
+            say(f'\nProject {name}:')
+            grant_github(name)
+    say('\nDone. To revoke all access: github.com → Settings → Applications → Authorized OAuth Apps → GitHub CLI → Revoke.')
+
+
+def grant_github(polis):
+    spec = load(polis)
+    repos = spec.get('repos') or []
+    if not repos or not all(REPO_NAME.fullmatch(r) for r in repos):
+        sys.exit(f'the description of {polis} names no repositories')
+    token = read_token()
+    for repo in repos:
+        seen = github_get(token, f'repos/{repo}')
+        if 'full_name' not in seen:
+            sys.exit(f'the kept sign-in does not reach {repo} (answer {seen.get("_status")}); nothing granted')
+        say(f'  access OK: {seen["full_name"]} (private={seen.get("private")})')
+    archon = gateway_agent(f'{polis}-archon')
+    work = private_dir()
+    try:
+        basic = secret_file(work, 'basic', base64.b64encode(f'x-access-token:{token}'.encode()).decode())
+        bearer = secret_file(work, 'bearer', token)
+        plain = secret_file(work, 'plain', token)
+        del token
+        for repo in repos:
+            put_secret(f'polis {polis}: git {repo}', basic, 'github.com', f'/{repo}.git/*', 'Authorization', 'Basic {value}', archon)
+            put_secret(f'polis {polis}: api {repo}', bearer, 'api.github.com', f'/repos/{repo}/*', 'Authorization', 'Bearer {value}', archon)
+        say('  access granted in the gateway, to the Archon only and to these repositories only')
+        git_env = {'ATLAS_GH_TOKEN_FILE': plain, 'GIT_TERMINAL_PROMPT': '0'}
+        auth = ['-c', 'credential.helper=', '-c', f'credential.helper={CREDENTIAL_HELPER}']
+        for repo in repos:
+            target = os.path.join(S.POLEIS, polis, 'repos', repo.split('/')[1])
+            url = f'https://github.com/{repo}.git'
+            if os.path.isdir(os.path.join(target, '.git')):
+                as_user(['git', '-C', target, *auth, 'fetch', '--quiet', 'origin'], env=git_env)
+                state = 'updated'
+            else:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                os.chown(os.path.dirname(target), S.USER.pw_uid, S.USER.pw_gid)
+                as_user(['git', *auth, 'clone', '--quiet', url, target], env=git_env)
+                state = 'cloned'
+            as_user(['git', '-C', target, 'remote', 'set-url', 'origin', url])
+            as_user(['git', '-C', target, 'config', 'user.name', S.GIT_NAME])
+            as_user(['git', '-C', target, 'config', 'user.email', S.GIT_EMAIL])
+            hook = os.path.join(target, '.git', 'hooks', 'pre-push')
+            with open(hook, 'w') as out:
+                out.write(PRE_PUSH)
+            os.chown(hook, S.USER.pw_uid, S.USER.pw_gid)
+            os.chmod(hook, 0o755)
+            head = as_user(['git', '-C', target, 'log', '--oneline', '-1']).strip()
+            say(f'  {repo}: {state}, {head[:70]}')
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def create_repo(repo):
+    """Create an empty private repository (with a first commit, so `main` exists) under the signed-in account or
+    under an organisation the signed-in account may create repositories in."""
+    if not REPO_NAME.fullmatch(repo):
+        sys.exit('usage: atlas-polis-login create-repo <owner>/<name>')
+    owner, name = repo.split('/')
+    token = read_token()
+    seen = github_get(token, f'repos/{repo}')
+    if 'full_name' in seen:
+        say(f'{seen["full_name"]} already exists (private={seen.get("private")}); nothing created')
+        return
+    who = github_get(token, 'user').get('login', '')
+    if not who:
+        sys.exit('the kept sign-in is not accepted by GitHub any more: the owner runs `atlas-polis-login github` again')
+    path = 'user/repos' if who.lower() == owner.lower() else f'orgs/{urllib.parse.quote(owner)}/repos'
+    made = github_request(token, path, {'name': name, 'private': True, 'auto_init': True}, method='POST')
+    del token
+    status = made.get('_status')
+    if status == 'unreachable':
+        sys.exit('GitHub is unreachable; nothing created')
+    if status:
+        why = {404: f'"{owner}" is not an organisation the signed-in account ({who}) can see',
+               403: f'the signed-in account ({who}) may not create repositories in "{owner}", or the organisation has '
+                    'not approved the GitHub CLI app (organisation settings → Third-party access)',
+               422: 'GitHub refused the name (taken, or not allowed)'}.get(status, f'answer {status}')
+        sys.exit(f'GitHub refused to create {repo}: {why}. The owner creates it on GitHub instead.')
+    if not made.get('private'):
+        sys.exit(f'{repo} was created but is NOT private: make it private on GitHub now')
+    say(f'created: {made["full_name"]} (private, default branch {made.get("default_branch")})')
+
+
+def forget_github():
+    if os.path.exists(S.TOKEN_FILE):
+        os.remove(S.TOKEN_FILE)
+        say('Stored GitHub sign-in removed. Access already granted to agents stays in the gateway.')
+    else:
+        say('No stored sign-in.')
+
+
+# ── other services ──
+
+def secret(polis, role):
+    need_terminal()
+    load(polis)
+    agent = gateway_agent(f'{polis}-{role}')
+    say(f'Service sign-in for the {role} agent of project {polis}. Input is hidden: nothing will show on screen.\n')
+    host = getpass.getpass('Service host (for example api.example.com): ').strip().lower()
+    host = urllib.parse.urlsplit(host if '://' in host else 'https://' + host).hostname or ''
+    if not re.fullmatch(r'[a-z0-9-]+(\.[a-z0-9-]+)+', host):
+        sys.exit('That is not a service host. Nothing saved.')
+    kind = input('Sign-in type: basic (login and password), bearer (token) or header:<header name>: ').strip()
+    if kind == 'basic':
+        login = getpass.getpass('Login: ').strip()
+        password = getpass.getpass('Password: ')
+        value, header, fmt = base64.b64encode(f'{login}:{password}'.encode()).decode(), 'Authorization', 'Basic {value}'
+        del password
+    elif kind == 'bearer':
+        value, header, fmt = getpass.getpass('Token: ').strip(), 'Authorization', 'Bearer {value}'
+    elif re.fullmatch(r'header:[A-Za-z0-9-]{1,60}', kind):
+        value, header, fmt = getpass.getpass('Value: ').strip(), kind.split(':', 1)[1], '{value}'
+    else:
+        sys.exit('Unknown sign-in type. Nothing saved.')
+    if not value:
+        sys.exit('Empty value. Nothing saved.')
+    work = private_dir()
+    try:
+        put_secret(f'polis {polis}: {role} {host}', secret_file(work, 'value', value), host, None, header, fmt, agent)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    say(f'\nDone: the sign-in for {host} is stored in the gateway and granted only to the {role} agent of project {polis}. Temporary file removed.')
+
+
+# ── open pull requests ──
+
+def checks_state(token, repo, sha):
+    """One word for a commit's checks: success, failure, pending or none."""
+    runs = github_get(token, f'repos/{repo}/commits/{sha}/check-runs?per_page=100')
+    states = []
+    for run in (runs.get('check_runs') or []) if isinstance(runs, dict) else []:
+        if run.get('status') != 'completed':
+            states.append('pending')
+        else:
+            states.append('success' if run.get('conclusion') in ('success', 'skipped', 'neutral') else 'failure')
+    combined = github_get(token, f'repos/{repo}/commits/{sha}/status')
+    for status in (combined.get('statuses') or []) if isinstance(combined, dict) else []:
+        state = status.get('state')
+        states.append('success' if state == 'success' else 'pending' if state == 'pending' else 'failure')
+    if not states:
+        return 'none'
+    if 'failure' in states:
+        return 'failure'
+    return 'pending' if 'pending' in states else 'success'
+
+
+def open_prs():
+    """Write the open pull requests of every polis repository. Only public facts of each pull request are kept."""
+    token = read_token()
+    found, errors = [], []
+    for polis in descriptions():
+        try:
+            spec = load(polis)
+        except (ValueError, SystemExit):
+            errors.append({'polis': polis, 'repo': None, 'status': 'bad description'})
+            continue
+        for repo in spec.get('repos') or []:
+            if not REPO_NAME.fullmatch(str(repo)):
+                continue
+            pulls = github_get(token, f'repos/{repo}/pulls?state=open&per_page=50')
+            if not isinstance(pulls, list):
+                errors.append({'polis': polis, 'repo': repo, 'status': pulls.get('_status')})
+                continue
+            for pr in pulls:
+                head = pr.get('head') or {}
+                found.append({
+                    'polis': polis, 'project': spec.get('title') or polis, 'repo': repo,
+                    'number': pr.get('number'), 'title': str(pr.get('title') or '')[:200],
+                    'branch': head.get('ref'), 'author': (pr.get('user') or {}).get('login'),
+                    'draft': bool(pr.get('draft')), 'url': pr.get('html_url'),
+                    'createdAt': pr.get('created_at'), 'updatedAt': pr.get('updated_at'),
+                    'checks': checks_state(token, repo, head.get('sha')) if head.get('sha') else 'none',
+                })
+    body = json.dumps({'generatedAt': int(time.time() * 1000), 'prs': found, 'errors': errors},
+                      ensure_ascii=False, indent=1)
+    if token in body:
+        sys.exit('refusing to write: the token would be in the file')
+    os.makedirs(os.path.dirname(S.PRS_FILE), exist_ok=True)
+    tmp = S.PRS_FILE + '.new'
+    with open(tmp, 'w') as f:
+        f.write(body + '\n')
+    os.chown(tmp, S.USER.pw_uid, S.USER.pw_gid)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, S.PRS_FILE)
+    say(f'{len(found)} open pull requests' + (f', {len(errors)} repositories unreadable' if errors else ''))
+
+
+def main():
+    global S
+    usage = ('usage: atlas-polis-login github | grant-github <polis> | create-repo <owner>/<name> | forget-github | '
+             'secret <polis> <role> | prs\n(see the top of this script for what each does)')
+    args = sys.argv[1:]
+    if not args or args[0] in ('-h', '--help', 'help'):
+        print(__doc__ if args else usage)
+        sys.exit(0 if args else 2)
+    if os.geteuid() != 0:
+        sys.exit('run as root')
+    S = Settings()
+    # A closed terminal (SIGHUP) or a kill must still run the cleanup of temporary secret files.
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, lambda *_: sys.exit('interrupted; nothing kept from this attempt'))
+    if args == ['github']:
+        github_login()
+    elif len(args) == 2 and args[0] == 'grant-github':
+        grant_github(args[1])
+    elif len(args) == 2 and args[0] == 'create-repo':
+        create_repo(args[1])
+    elif args == ['forget-github']:
+        forget_github()
+    elif len(args) == 3 and args[0] == 'secret' and re.fullmatch(r'[a-z]{3,20}', args[2]):
+        secret(args[1], args[2])
+    elif args == ['prs']:
+        open_prs()
+    else:
+        sys.exit(usage)
+
+
+if __name__ == '__main__':
+    main()

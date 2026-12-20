@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Teams of Atlas agents: a lead that takes work from a parent agent, and members that only the lead talks to.
+
+  atlas-team create <team> [--force]   create the team described in team-templates/<team>.json (safe to repeat)
+  atlas-team show                      the teams that exist, their agents and who may write to whom
+  atlas-team remove <team>             delete the team's agents; their folders and sessions are moved, not erased,
+                                       to <archive>/<date>/
+
+Run as the NanoClaw user (ATLAS_USER), never as root. A team description names its agents (folder, display name,
+instructions file, optional model "class" and apt packages) and optionally the parent (default: ATLAS_PARENT,
+"orchestrator"). `create` makes the agent groups with `ncl groups create`, writes each agent's
+instructions.prepend.md from the template (an existing file is kept unless --force), makes its work/ folder, gives
+it the model of its class (model-classes.json) when it has none yet, installs the packages (the image is rebuilt)
+and adds the destinations:
+
+  parent -> lead  (named after the lead's folder)      lead -> parent  (the parent's own folder name)
+  lead   -> member (named after the member's folder)   member -> lead  (named "lead")
+
+Nothing else is wired: team agents get no chats, cannot write to the owner and have no host mounts except the
+shared knowledge folder (atlas-knowledge, read-only). Fine-tuning afterwards (connectors, packages, folders, skills)
+is described in docs/TEAMS.md.
+
+Settings (environment, or KEY=VALUE lines in /etc/atlas/atlas.env when that file belongs to root): ATLAS_REPO,
+ATLAS_ARCHIVE, ATLAS_PARENT, ATLAS_NCL — see atlas-polis.
+"""
+import argparse, datetime, json, os, pwd, shutil, subprocess, sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def read_config():
+    """ATLAS_* settings: the environment first, then the KEY=VALUE file ATLAS_CONFIG (default /etc/atlas/atlas.env),
+    used only when it belongs to root and only root can write it."""
+    values = {}
+    path = os.environ.get('ATLAS_CONFIG', '/etc/atlas/atlas.env')
+    try:
+        st = os.stat(path)
+        if st.st_uid == 0 and not st.st_mode & 0o022:
+            with open(path, encoding='utf-8') as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith('#') and '=' in line:
+                        key, value = line.split('=', 1)
+                        values[key.strip()] = value.strip().strip('"\'')
+    except OSError:
+        pass
+    values.update({k: v for k, v in os.environ.items() if k.startswith('ATLAS_') and v})
+    return values
+
+
+CFG = read_config()
+
+
+def find_repo():
+    if CFG.get('ATLAS_REPO'):
+        return os.path.abspath(CFG['ATLAS_REPO'])
+    candidate = os.path.dirname(HERE)
+    if os.path.isfile(os.path.join(candidate, 'package.json')) and os.path.isdir(os.path.join(candidate, 'deploy')):
+        return candidate
+    sys.exit('cannot find the NanoClaw checkout: set ATLAS_REPO (in the environment or /etc/atlas/atlas.env)')
+
+
+class Settings:
+    def __init__(self):
+        self.REPO = find_repo()
+        home = pwd.getpwuid(os.stat(self.REPO).st_uid).pw_dir
+        self.TEMPLATES = os.path.join(self.REPO, 'deploy', 'team-templates')
+        self.MODEL_CLASSES = os.path.join(self.REPO, 'deploy', 'model-classes.json')
+        self.ARCHIVE = os.path.abspath(CFG.get('ATLAS_ARCHIVE') or os.path.join(os.path.dirname(self.REPO), 'removed-agents'))
+        self.PARENT = CFG.get('ATLAS_PARENT') or 'orchestrator'
+        local_ncl = os.path.join(home, '.local', 'bin', 'ncl')
+        self.NCL = CFG.get('ATLAS_NCL') or (local_ncl if os.path.exists(local_ncl) else shutil.which('ncl') or local_ncl)
+        self.ENV = dict(os.environ, NANOCLAW_NO_DIAGNOSTICS='1')
+        knowledge = [p for p in (os.path.join(HERE, 'atlas-knowledge'), os.path.join(self.REPO, 'deploy', 'atlas-knowledge'))
+                     if os.path.isfile(p)]
+        self.KNOWLEDGE_CMD = knowledge[0] if knowledge else None
+
+
+S = None
+
+
+def ncl(*args):
+    done = subprocess.run([S.NCL, *args, '--json'], cwd=S.REPO, env=S.ENV, capture_output=True, text=True)
+    try:
+        frame = json.loads(done.stdout)
+    except ValueError:
+        sys.exit(f'ncl {" ".join(args)}: {done.stdout.strip() or done.stderr.strip()}')
+    if not frame.get('ok'):
+        sys.exit(f'ncl {" ".join(args)}: {json.dumps(frame.get("error") or frame, ensure_ascii=False)}')
+    return frame.get('data')
+
+
+def apply_model_class(group_id, cls, config):
+    """Give an agent that has no model yet the model and effort of its class (model-classes.json).
+    A model set by hand is kept. True when something was set."""
+    if config.get('model'):
+        return False
+    wanted = json.load(open(S.MODEL_CLASSES, encoding='utf-8'))['classes'][cls]
+    ncl('groups', 'config', 'update', '--id', group_id, '--model', wanted['model'], '--effort', wanted['effort'])
+    print(f'  model: {wanted["model"]}, effort {wanted["effort"]} (class {cls})')
+    return True
+
+
+def groups_by_folder():
+    return {g['folder']: g for g in ncl('groups', 'list')}
+
+
+def destinations():
+    return {(d['agent_group_id'], d['local_name']): d for d in ncl('destinations', 'list')}
+
+
+def load(team):
+    path = os.path.join(S.TEMPLATES, f'{team}.json')
+    if not os.path.isfile(path):
+        names = sorted(f[:-5] for f in os.listdir(S.TEMPLATES) if f.endswith('.json'))
+        sys.exit(f'no such team description: {team}. Known: {", ".join(names) or "none"}')
+    spec = json.load(open(path, encoding='utf-8'))
+    spec.setdefault('parent', S.PARENT)
+    spec['agents'] = [spec['lead'], *spec.get('members', [])]
+    for agent in spec['agents']:
+        if not os.path.isfile(os.path.join(S.TEMPLATES, agent['instructions'])):
+            sys.exit(f'{path}: no instructions file team-templates/{agent["instructions"]}')
+    return spec
+
+
+def links(spec, ids):
+    """(from id, local name, to id) for every destination the team needs."""
+    lead, parent = spec['lead']['folder'], spec['parent']
+    out = [(ids[parent], lead, ids[lead]), (ids[lead], parent, ids[parent])]
+    for member in spec.get('members', []):
+        out += [(ids[lead], member['folder'], ids[member['folder']]), (ids[member['folder']], 'lead', ids[lead])]
+    return out
+
+
+def create(team, force):
+    spec = load(team)
+    known = groups_by_folder()
+    if spec['parent'] not in known:
+        sys.exit(f'the parent agent "{spec["parent"]}" does not exist (set ATLAS_PARENT or "parent" in the description)')
+    for agent in spec['agents']:
+        folder = agent['folder']
+        if folder in known:
+            print(f'{agent["name"]}: exists ({known[folder]["id"]})')
+        else:
+            ncl('groups', 'create', '--folder', folder, '--name', agent['name'])
+            print(f'{agent["name"]}: created')
+        group_dir = os.path.join(S.REPO, 'groups', folder)
+        os.makedirs(os.path.join(group_dir, 'work'), exist_ok=True)
+        target = os.path.join(group_dir, 'instructions.prepend.md')
+        if force or not os.path.exists(target):
+            text = open(os.path.join(S.TEMPLATES, agent['instructions']), encoding='utf-8').read()
+            with open(target, 'w', encoding='utf-8') as out:
+                out.write(text.replace('{{parent}}', spec['parent']))
+            print(f'  instructions written from {agent["instructions"]}')
+        else:
+            print('  instructions kept (use --force to overwrite from the template)')
+    ids = {folder: g['id'] for folder, g in groups_by_folder().items()}
+    for agent in spec['agents']:
+        group_id = ids[agent['folder']]
+        config = ncl('groups', 'config', 'get', group_id)
+        is_lead = agent is spec['lead']
+        apply_model_class(group_id, agent.get('class') or ('lead' if is_lead else 'doer'), config)
+        installed = config.get('packages_apt') or []
+        missing = [package for package in agent.get('apt', []) if package not in installed]
+        for package in missing:
+            ncl('groups', 'config', 'add-package', '--id', group_id, '--apt', package)
+        if missing:
+            ncl('groups', 'restart', '--id', group_id, '--rebuild')
+            print(f'{agent["name"]}: packages added ({", ".join(missing)}), image rebuilt')
+    have = destinations()
+    for source, name, target in links(spec, ids):
+        existing = have.get((source, name))
+        if existing and existing['target_id'] == target:
+            continue
+        if existing:
+            sys.exit(f'destination "{name}" of {source} already points elsewhere; not touching it')
+        ncl('destinations', 'add', '--agent-group-id', source, '--local-name', name,
+            '--target-type', 'agent', '--target-id', target)
+        print(f'  destination added: {source} -> {name}')
+    if S.KNOWLEDGE_CMD:
+        subprocess.run([S.KNOWLEDGE_CMD, 'sync'], check=False)
+    print(f'team "{team}" is ready. Tell the parent about its new lead: add a line to '
+          f'groups/{spec["parent"]}/instructions.prepend.md, then `ncl groups restart --id <parent id>`.')
+
+
+def show():
+    known = groups_by_folder()
+    names = {g['id']: g['name'] for g in known.values()}
+    have = destinations()
+    for file in sorted(os.listdir(S.TEMPLATES)):
+        if not file.endswith('.json'):
+            continue
+        spec = load(file[:-5])
+        present = [a for a in spec['agents'] if a['folder'] in known]
+        state = f'{len(present)} of {len(spec["agents"])} agents' if present else 'not created'
+        print(f'{spec["team"]}: {state}')
+        for agent in present:
+            group = known[agent['folder']]
+            to = sorted(f'{name} ({names.get(d["target_id"], d["target_id"])})'
+                        for (source, name), d in have.items() if source == group['id'])
+            role = 'lead' if agent is spec['lead'] else 'member'
+            print(f'  {agent["name"]} [{role}] folder={agent["folder"]} id={group["id"]}')
+            print(f'    may write to: {", ".join(to) or "nobody"}')
+
+
+def remove(team):
+    spec = load(team)
+    known = groups_by_folder()
+    present = [a for a in spec['agents'] if a['folder'] in known]
+    if not present:
+        sys.exit(f'team "{team}" has no agents to remove')
+    dest = os.path.join(S.ARCHIVE, datetime.date.today().isoformat())
+    os.makedirs(os.path.join(dest, 'groups'), exist_ok=True)
+    os.makedirs(os.path.join(dest, 'v2-sessions'), exist_ok=True)
+    record_path = os.path.join(dest, 'agents.json')
+    record = json.load(open(record_path)) if os.path.exists(record_path) else {}
+    gone = {known[a['folder']]['id'] for a in present}
+    for (source, name), d in destinations().items():
+        if source not in gone and d['target_id'] in gone:
+            ncl('destinations', 'remove', '--agent-group-id', source, '--local-name', name)
+    for agent in present:
+        group = known[agent['folder']]
+        ncl('groups', 'delete', '--id', group['id'])
+        record[group['id']] = {'name': agent['name']}
+        for source, target in ((os.path.join(S.REPO, 'groups', agent['folder']), os.path.join(dest, 'groups', agent['folder'])),
+                               (os.path.join(S.REPO, 'data', 'v2-sessions', group['id']), os.path.join(dest, 'v2-sessions', group['id']))):
+            if os.path.exists(source) and not os.path.exists(target):
+                shutil.move(source, target)
+        print(f'{agent["name"]}: removed, files moved to {dest}')
+    json.dump(record, open(record_path, 'w'), ensure_ascii=False, indent=2)
+
+
+def main():
+    global S
+    ap = argparse.ArgumentParser(prog='atlas-team', description='Teams of Atlas agents (see docs/TEAMS.md)')
+    sub = ap.add_subparsers(dest='verb', required=True)
+    c = sub.add_parser('create', help='create the team in team-templates/<team>.json')
+    c.add_argument('team'); c.add_argument('--force', action='store_true')
+    sub.add_parser('show', help='the teams that exist')
+    sub.add_parser('remove', help='delete the agents of a team').add_argument('team')
+    args = ap.parse_args()
+    if os.geteuid() == 0:
+        sys.exit('run as the NanoClaw user, not root')
+    S = Settings()
+    if args.verb == 'create':
+        create(args.team, args.force)
+    elif args.verb == 'show':
+        show()
+    else:
+        remove(args.team)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,9 @@
+[Unit]
+Description=Atlas: list open pull requests of polis repositories (data/open-prs.json)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# ATLAS_REPO and the other settings come from /etc/atlas/atlas.env (read by the script itself).
+ExecStart=/usr/local/sbin/atlas-polis-login prs

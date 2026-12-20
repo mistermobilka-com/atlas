@@ -1,0 +1,1123 @@
+#!/usr/bin/env python3
+"""Poleis of Atlas: long-lived projects, each with its own agents, folder and repositories.
+
+  atlas-polis create <polis> [--force]         create the polis described in polis-templates/<polis>.json
+  atlas-polis import <archive.zip> [--force]   ROOT. Add a polis from a hand-over archive in one go (see below)
+  atlas-polis render <polis|file.json> [--out DIR]
+                                               compose every agent's instructions without touching the system
+                                               (a check of a description and of the role templates)
+  atlas-polis register                         rewrite the list of poleis in the instructions of the orchestrator
+                                               and of the owner's personal agent
+  atlas-polis probe <polis>                    silent check: the Archon writes a file, every helper answers it
+  atlas-polis show                             the poleis that exist: agents, who may write to whom, mounts
+  atlas-polis remove <polis>                   delete the polis' agents; their folders and sessions are moved, not
+                                               erased, to <archive>/<date>/; the project folder stays
+  atlas-polis pause <polis>                    put a polis to sleep: its scheduled tasks are paused, the
+                                               orchestrator can no longer send it work, its containers stop; the
+                                               owner can still reach the Archon. State kept in <polis folder>/paused.json
+  atlas-polis resume <polis>                   undo pause
+  atlas-polis archive <polis> [--dry-run]      pack the project folder and the agents' folders into
+                                               <archive>/<date>/poleis/<polis>.tar.gz (without node_modules and
+                                               browsers), then `remove`, then move the project folder and the
+                                               description into the same place
+
+Every verb but `import` and `render` runs as the NanoClaw user (ATLAS_USER), never as root. The hand-over archive
+is what the prompt in deploy/polis-handoff-prompt.md produces; the steps an AI follows to add a polis are in
+deploy/POLIS-RUNBOOK.md; the concepts are in docs/TEAMS.md.
+
+A polis has one Archon (the lead: it runs the project, talks to the owner and to the parent agent, and directs the
+helpers) and any number of helpers that only the Archon talks to (and, with "peers": true, each other). Agents of
+a polis carry no personal names: they are told apart by role and project ("Archon · <title>"). A role is a
+template, polis-templates/<role>.md.
+
+`create` makes, in this order:
+
+  the project folder   <poleis>/<polis>/{files,repos,shared,tools,handoff,seed}
+  the agent groups     folders <polis>-archon and <polis>-<role>, with work/ and memory/
+  instructions         role template with {{...}} filled in and <!-- if X --> blocks kept only when the polis has X
+                       (repos, services, personal_data, helpers, writers, peers, nopeers). The project's own part,
+                       seed/<role>.md, follows it in the Archon's file; for a helper it goes to
+                       memory/instructions.md, which the Archon edits. Existing files are kept unless --force
+  memory               seed/<role>-memory/ copied into the agent's memory/ (never overwriting a file it has)
+  model                the model and effort of the agent's class (model-classes.json) when it has none yet
+  packages             apt packages named in the description (the image is rebuilt)
+  mounts               listed per agent in the description; the mount allowlist is extended to cover them
+  destinations         parent -> Archon (named after the polis)   Archon -> parent (the parent's folder name)
+                       Archon -> helper (named after the role)    helper -> Archon (named "archon")
+                       helper -> helper (named after the role; only with "peers": true)
+                       Archon -> owner  (the owner's chat, copied from the agent named in "owner_via")
+
+Settings (environment, or KEY=VALUE lines in /etc/atlas/atlas.env when that file belongs to root):
+
+  ATLAS_REPO           the NanoClaw checkout (default: the folder above this script's real location)
+  ATLAS_USER           the user NanoClaw runs as (default: the owner of ATLAS_REPO)
+  ATLAS_POLEIS         where project folders live (default: <ATLAS_REPO>/../poleis)
+  ATLAS_ARCHIVE        where removed agents go (default: <ATLAS_REPO>/../removed-agents)
+  ATLAS_PARENT         folder of the orchestrator agent (default: orchestrator)
+  ATLAS_OWNER_AGENT    folder of the owner's personal agent, whose chat the Archons share (no default)
+  ATLAS_NCL            the ncl command (default: ~/.local/bin/ncl of ATLAS_USER, else ncl on PATH)
+  ATLAS_LOGIN          atlas-polis-login, which `import` runs as root (default: next to this script, else
+                       /usr/local/sbin/atlas-polis-login)
+  ATLAS_GITHUB_TOKEN_FILE   the kept GitHub sign-in; `import` only checks that it exists
+"""
+import argparse, datetime, json, os, pwd, re, shutil, subprocess, sys, tempfile, time, zipfile
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SUBFOLDERS = ('files', 'repos', 'shared', 'tools', 'handoff', 'seed')
+MARK = 'Atlas poleis (atlas-polis)'
+BEGIN, END = '<!-- atlas-poleis:begin -->', '<!-- atlas-poleis:end -->'
+CODE = re.compile(r'[a-z][a-z0-9-]{1,19}')
+ROLE = re.compile(r'[a-z]{3,20}')
+REPO_NAME = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
+APT_NAME = re.compile(r'[a-z0-9][a-z0-9+.-]{0,60}')
+HOST = re.compile(r'(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)+')
+KIND = re.compile(r'basic|bearer|header:[A-Za-z0-9-]{1,60}')
+RESERVED = {'orchestrator', 'owner', 'archon', 'atlas', 'lead', 'parent', 'personal', 'nous'}
+SAMPLES = {'example'}  # descriptions shipped as samples: never created, listed or granted
+MAX_FILES, MAX_BYTES = 5000, 500 * 1024 * 1024
+# Helpers that write code: they get the repositories read-write, mounted at the same path as the Archon's
+# (/workspace/extra/polis/repos), so git worktrees made by one are valid for all. They commit; only the Archon pushes.
+WRITING_ROLES = {'tekton', 'porthmeus', 'zographos', 'rhetor'}
+ROLE_CLASS = {'tekton': 'builder', 'porthmeus': 'doer-code', 'zographos': 'designer', 'rhetor': 'specialist',
+              'phylax': 'specialist', 'elenchos': 'tester'}
+
+
+# ── settings ──
+
+def read_config():
+    """ATLAS_* settings: the environment first, then the KEY=VALUE file ATLAS_CONFIG (default /etc/atlas/atlas.env),
+    used only when it belongs to root and only root can write it."""
+    values = {}
+    path = os.environ.get('ATLAS_CONFIG', '/etc/atlas/atlas.env')
+    try:
+        st = os.stat(path)
+        if st.st_uid == 0 and not st.st_mode & 0o022:
+            with open(path, encoding='utf-8') as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith('#') and '=' in line:
+                        key, value = line.split('=', 1)
+                        values[key.strip()] = value.strip().strip('"\'')
+    except OSError:
+        pass
+    values.update({k: v for k, v in os.environ.items() if k.startswith('ATLAS_') and v})
+    return values
+
+
+CFG = read_config()
+
+
+def find_repo():
+    if CFG.get('ATLAS_REPO'):
+        return os.path.abspath(CFG['ATLAS_REPO'])
+    candidate = os.path.dirname(HERE)  # <repo>/deploy/atlas-polis
+    if os.path.isfile(os.path.join(candidate, 'package.json')) and os.path.isdir(os.path.join(candidate, 'deploy')):
+        return candidate
+    sys.exit('cannot find the NanoClaw checkout: set ATLAS_REPO (in the environment or /etc/atlas/atlas.env)')
+
+
+class Settings:
+    def __init__(self):
+        self.REPO = find_repo()
+        self.USER = CFG.get('ATLAS_USER') or pwd.getpwuid(os.stat(self.REPO).st_uid).pw_name
+        account = pwd.getpwnam(self.USER)
+        self.UID, self.GID, self.HOME = account.pw_uid, account.pw_gid, account.pw_dir
+        base = os.path.dirname(self.REPO)
+        self.TEMPLATES = os.path.join(self.REPO, 'deploy', 'polis-templates')
+        self.MODEL_CLASSES = os.path.join(self.REPO, 'deploy', 'model-classes.json')
+        self.POLEIS = os.path.abspath(CFG.get('ATLAS_POLEIS') or os.path.join(base, 'poleis'))
+        self.ARCHIVE = os.path.abspath(CFG.get('ATLAS_ARCHIVE') or os.path.join(base, 'removed-agents'))
+        self.ALLOWLIST = os.path.join(self.HOME, '.config', 'nanoclaw', 'mount-allowlist.json')
+        self.PARENT = CFG.get('ATLAS_PARENT') or 'orchestrator'
+        self.OWNER_AGENT = CFG.get('ATLAS_OWNER_AGENT') or ''
+        local_ncl = os.path.join(self.HOME, '.local', 'bin', 'ncl')
+        self.NCL = CFG.get('ATLAS_NCL') or (local_ncl if os.path.exists(local_ncl) else shutil.which('ncl') or local_ncl)
+        self.SELF = os.path.realpath(__file__)
+        # import runs it as root: prefer a root-owned copy next to this one or in /usr/local/sbin over the checkout.
+        self.LOGIN = CFG.get('ATLAS_LOGIN') or next(
+            (p for p in (os.path.join(HERE, 'atlas-polis-login'), '/usr/local/sbin/atlas-polis-login',
+                         os.path.join(self.REPO, 'deploy', 'atlas-polis-login')) if os.path.isfile(p)),
+            '/usr/local/sbin/atlas-polis-login')
+        self.KNOWLEDGE_CMD = sibling('atlas-knowledge', self.REPO, None)
+        self.GITHUB_TOKEN = CFG.get('ATLAS_GITHUB_TOKEN_FILE') or '/root/.config/atlas/github-token'
+        path = f'{self.HOME}/.local/bin:{self.HOME}/bin:/usr/local/bin:/usr/bin:/bin'
+        self.ENV = dict(os.environ, NANOCLAW_NO_DIAGNOSTICS='1', PATH=os.environ.get('PATH') or path)
+        self.USER_ENV = {'HOME': self.HOME, 'PATH': path, 'XDG_RUNTIME_DIR': f'/run/user/{self.UID}',
+                         'NANOCLAW_NO_DIAGNOSTICS': '1', 'LANG': os.environ.get('LANG', 'C.UTF-8'),
+                         **{k: v for k, v in CFG.items() if k.startswith('ATLAS_') and k != 'ATLAS_CONFIG'}}
+
+
+def sibling(name, repo, fallback):
+    for candidate in (os.path.join(HERE, name), os.path.join(repo, 'deploy', name)):
+        if os.path.isfile(candidate):
+            return candidate
+    return fallback
+
+
+S = None
+
+
+def settings():
+    global S
+    if S is None:
+        S = Settings()
+    return S
+
+
+# ── ncl ──
+
+def ncl(*args):
+    done = subprocess.run([S.NCL, *args, '--json'], cwd=S.REPO, env=S.ENV, capture_output=True, text=True)
+    try:
+        frame = json.loads(done.stdout)
+    except ValueError:
+        sys.exit(f'ncl {" ".join(args)}: {done.stdout.strip() or done.stderr.strip()}')
+    if not frame.get('ok'):
+        sys.exit(f'ncl {" ".join(args)}: {json.dumps(frame.get("error") or frame, ensure_ascii=False)}')
+    return frame.get('data')
+
+
+def model_classes():
+    return json.load(open(S.MODEL_CLASSES, encoding='utf-8'))['classes']
+
+
+def apply_model_class(group_id, cls, config):
+    """Give an agent that has no model yet the model and effort of its class (model-classes.json).
+    A model set by hand is kept. True when something was set."""
+    if config.get('model'):
+        return False
+    wanted = model_classes()[cls]
+    ncl('groups', 'config', 'update', '--id', group_id, '--model', wanted['model'], '--effort', wanted['effort'])
+    print(f'  model: {wanted["model"]}, effort {wanted["effort"]} (class {cls})')
+    return True
+
+
+def groups_by_folder():
+    return {g['folder']: g for g in ncl('groups', 'list')}
+
+
+def destinations():
+    return {(d['agent_group_id'], d['local_name']): d for d in ncl('destinations', 'list')}
+
+
+# ── descriptions ──
+
+def descriptions():
+    return sorted(f[:-5] for f in os.listdir(S.TEMPLATES) if f.endswith('.json') and f[:-5] not in SAMPLES)
+
+
+def load(polis):
+    path = os.path.join(S.TEMPLATES, f'{polis}.json')
+    if polis in SAMPLES:
+        sys.exit(f'{polis}.json is a sample: copy it to polis-templates/<code>.json, set "polis" to <code>, edit it')
+    if not os.path.isfile(path):
+        sys.exit(f'no such polis description: {polis}. Known: {", ".join(descriptions()) or "none"}')
+    spec = load_file(path)
+    if spec.get('polis') != polis:
+        sys.exit(f'{path}: "polis" must be "{polis}"')
+    return spec
+
+
+def load_file(path):
+    try:
+        spec = json.load(open(path, encoding='utf-8'))
+    except ValueError as err:
+        sys.exit(f'{path}: not valid JSON: {err}')
+    problems = validate(spec)
+    if problems:
+        sys.exit(f'{path}:\n' + '\n'.join(f'  - {p}' for p in problems))
+    spec.setdefault('parent', S.PARENT)
+    spec.setdefault('owner_via', S.OWNER_AGENT)
+    spec['archon'] = dict(spec['archon'], role='archon')
+    spec['agents'] = [spec['archon'], *spec.get('helpers', [])]
+    for agent in spec['agents']:
+        agent['folder'] = f'{spec["polis"]}-{agent["role"]}'
+        agent['name'] = f'{agent["role"].capitalize()} · {spec["title"]}'
+    return spec
+
+
+def validate(spec):
+    """Everything wrong with a description, as a list of lines (empty when it is fine)."""
+    out = []
+    code = spec.get('polis', '')
+    if not isinstance(code, str) or not CODE.fullmatch(code) or code in RESERVED:
+        out.append(f'"polis" must be 2-20 lowercase latin letters, digits and dashes, not one of {sorted(RESERVED)}')
+    if not isinstance(spec.get('title'), str) or not spec['title'].strip():
+        out.append('"title" is missing')
+    for repo in spec.get('repos') or []:
+        if not isinstance(repo, str) or not REPO_NAME.fullmatch(repo):
+            out.append(f'bad repository "{repo}": use <owner>/<name>')
+    if not isinstance(spec.get('archon'), dict):
+        out.append('"archon" is missing (an object with "apt" and "mounts")')
+        return out
+    helpers = spec.get('helpers') or []
+    roles = ['archon'] + [h.get('role', '') for h in helpers]
+    if len(set(roles)) != len(roles):
+        out.append('a role appears twice')
+    classes = {}
+    try:
+        classes = model_classes()
+    except (OSError, ValueError, KeyError):
+        out.append(f'{S.MODEL_CLASSES} is missing or not valid')
+    for agent in [dict(spec['archon'], role='archon'), *helpers]:
+        role = agent.get('role', '')
+        if not ROLE.fullmatch(role):
+            out.append(f'bad role "{role}": 3-20 lowercase latin letters')
+            continue
+        if not os.path.isfile(os.path.join(S.TEMPLATES, f'{role}.md')):
+            out.append(f'no template for the role "{role}": write polis-templates/{role}.md first')
+        for package in agent.get('apt') or []:
+            if not isinstance(package, str) or not APT_NAME.fullmatch(package):
+                out.append(f'{role}: bad package name "{package}"')
+        for mount in agent.get('mounts') or []:
+            source = mount.get('from', '')
+            if not (source == 'polis' or source.startswith('polis/') or source.startswith('memory:')):
+                out.append(f'{role}: mount source "{source}" is neither polis[/sub] nor memory:<role>')
+            elif '..' in source.split('/'):
+                out.append(f'{role}: mount source "{source}" leaves the project folder')
+            if not re.fullmatch(r'[a-z0-9][a-z0-9/_-]{0,60}', str(mount.get('as', ''))):
+                out.append(f'{role}: mount name "{mount.get("as")}" must be a short relative path')
+        if agent.get('class') and classes and agent['class'] not in classes:
+            out.append(f'{role}: class "{agent["class"]}" is not in model-classes.json')
+    for service in spec.get('services') or []:
+        if not HOST.fullmatch(str(service.get('host', ''))):
+            out.append(f'bad service host "{service.get("host")}"')
+        if service.get('for', 'archon') not in roles:
+            out.append(f'service {service.get("host")}: "for" names a role the polis does not have')
+        if service.get('kind') and not KIND.fullmatch(str(service['kind'])):
+            out.append(f'service {service.get("host")}: kind must be basic, bearer or header:<name>')
+    return out
+
+
+def host_path(spec, source):
+    """A mount source: 'polis' or 'polis/<sub>' is the project folder; 'memory:<role>' is that agent's memory folder."""
+    if source.startswith('memory:'):
+        return os.path.join(S.REPO, 'groups', f'{spec["polis"]}-{source[7:]}', 'memory')
+    if source == 'polis' or source.startswith('polis/'):
+        return os.path.normpath(os.path.join(S.POLEIS, spec['polis'], source[6:]))
+    sys.exit(f'mount source "{source}" is neither polis[/sub] nor memory:<role>')
+
+
+def allow_roots(polis, paths):
+    """Make sure every path is under a read-write root of the mount allowlist; roots this script once added for
+    the polis' agent folders and no longer needs are dropped. Returns True when the file changed."""
+    current = json.load(open(S.ALLOWLIST)) if os.path.exists(S.ALLOWLIST) else {'allowedRoots': [], 'blockedPatterns': []}
+    raw = json.dumps(current, sort_keys=True)
+    current.pop('nonMainReadOnly', None)  # ignored by the host, and warned about on every load
+    own = os.path.join(S.REPO, 'groups', f'{polis}-')
+    roots = [r for r in current.get('allowedRoots', [])
+             if not (r.get('description') == MARK and r['path'].startswith(own) and r['path'] not in paths)]
+    current['allowedRoots'] = roots
+    current.setdefault('blockedPatterns', [])
+
+    def covered(path):
+        return any(r.get('allowReadWrite') and (path == r['path'] or path.startswith(r['path'].rstrip('/') + '/'))
+                   for r in roots)
+
+    for path in paths:
+        if not covered(path):
+            root = S.POLEIS if path.startswith(S.POLEIS + '/') or path == S.POLEIS else path
+            roots.append({'path': root, 'allowReadWrite': True, 'description': MARK})
+    if json.dumps(current, sort_keys=True) == raw and os.path.exists(S.ALLOWLIST):
+        return False
+    os.makedirs(os.path.dirname(S.ALLOWLIST), exist_ok=True)
+    with open(S.ALLOWLIST + '.new', 'w') as out:
+        json.dump(current, out, indent=2)
+        out.write('\n')
+    os.replace(S.ALLOWLIST + '.new', S.ALLOWLIST)
+    return True
+
+
+# ── instructions ──
+
+COND_INLINE = re.compile(r'<!-- if ([a-z_]+) -->([^\n]*?)<!-- end -->')
+COND_BLOCK = re.compile(r'^<!-- if ([a-z_]+) -->\n((?:(?!<!-- if ).)*?)^<!-- end -->\n', re.S | re.M)
+
+
+def conditional(text, flags):
+    """Keep <!-- if X --> … <!-- end --> parts only when flags[X] is true. Inside one line they cut text out of the
+    line; with the markers on lines of their own they cut whole lines, and may hold other blocks."""
+    while True:
+        new = COND_INLINE.sub(lambda m: m.group(2) if flags.get(m.group(1)) else '', text)
+        new = COND_BLOCK.sub(lambda m: m.group(2) if flags.get(m.group(1)) else '', new)
+        if new == text:
+            break
+        text = new
+    return re.sub(r'\n{3,}', '\n\n', text)
+
+
+def compose_instructions(spec, agent):
+    template = open(os.path.join(S.TEMPLATES, f'{agent["role"]}.md'), encoding='utf-8').read()
+    helpers = ', '.join(f'`{h["role"]}`' for h in spec.get('helpers', [])) or 'none yet'
+    writers = [h['role'] for h in spec.get('helpers', [])
+               if any(m.get('rw') and m.get('from') == 'polis/repos' for m in h.get('mounts', []))]
+    flags = {'repos': bool(spec.get('repos')), 'helpers': bool(spec.get('helpers')), 'writers': bool(writers),
+             'personal_data': bool(spec.get('personal_data')),
+             'peers': bool(spec.get('peers')), 'nopeers': not spec.get('peers'),
+             'services': any(s.get('for', 'archon') == agent['role'] for s in spec.get('services', []))}
+    text = (conditional(template, flags).replace('{{title}}', spec['title']).replace('{{polis}}', spec['polis'])
+            .replace('{{parent}}', spec['parent']).replace('{{helpers}}', helpers)
+            .replace('{{writers}}', ', '.join(f'`{w}`' for w in writers))
+            .replace('{{peers}}', ', '.join(f'`{h["role"]}`' for h in spec.get('helpers', []) if h['role'] != agent['role'])))
+    seed = os.path.join(S.POLEIS, spec['polis'], 'seed', f'{agent["role"]}.md')
+    if agent['role'] == 'archon' and os.path.isfile(seed):
+        text = text.rstrip('\n') + '\n\n---\n\n' + open(seed, encoding='utf-8').read()
+    return text
+
+
+def project_instructions(spec, agent, group_dir):
+    """A helper's project part lives in its memory, where the Archon can edit it."""
+    seed = os.path.join(S.POLEIS, spec['polis'], 'seed', f'{agent["role"]}.md')
+    target = os.path.join(group_dir, 'memory', 'instructions.md')
+    # Never overwritten once there, not even with --force: the Archon maintains it.
+    if agent['role'] == 'archon' or not os.path.isfile(seed) or os.path.exists(target):
+        return False
+    shutil.copyfile(seed, target)
+    return True
+
+
+def render(target, out_dir):
+    """Compose every agent's instructions into out_dir (or print them). Touches nothing else."""
+    spec = load_file(target) if target.endswith('.json') else load(target)
+    leftovers = 0
+    for agent in spec['agents']:
+        text = compose_instructions(spec, agent)
+        left = sorted(set(re.findall(r'\{\{[^}]*\}\}|<!-- (?:if [a-z_]+|end) -->', text)))
+        leftovers += len(left)
+        if out_dir:
+            path = os.path.join(out_dir, agent['folder'], 'instructions.prepend.md')
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write(text)
+            print(f'{agent["name"]}: {path} ({len(text.splitlines())} lines)' + (f'; LEFT OVER: {", ".join(left)}' if left else ''))
+        else:
+            print(f'===== {agent["folder"]}/instructions.prepend.md =====\n{text}')
+            if left:
+                print(f'LEFT OVER: {", ".join(left)}')
+    return leftovers == 0
+
+
+def copy_missing(source, target):
+    copied = 0
+    for root, _dirs, files in os.walk(source):
+        for name in files:
+            relative = os.path.relpath(os.path.join(root, name), source)
+            dest = os.path.join(target, relative)
+            if os.path.exists(dest):
+                continue
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.copyfile(os.path.join(root, name), dest)
+            copied += 1
+    return copied
+
+
+def model_class(spec, agent):
+    """The agent's class in model-classes.json: given in the description, else by role."""
+    if agent.get('class'):
+        return agent['class']
+    if agent['role'] == 'archon':
+        return 'lead-code' if spec.get('repos') else 'lead'
+    return ROLE_CLASS.get(agent['role'], 'doer')
+
+
+# ── create ──
+
+def create(polis, force):
+    spec = load(polis)
+    if not spec['owner_via']:
+        sys.exit('no owner agent: set ATLAS_OWNER_AGENT to the folder of the owner\'s personal agent '
+                 '(or "owner_via" in the description)')
+    known = groups_by_folder()
+    for needed in (spec['parent'], spec['owner_via']):
+        if needed not in known:
+            sys.exit(f'the agent "{needed}" named as parent or owner agent does not exist')
+    for sub in SUBFOLDERS:
+        os.makedirs(os.path.join(S.POLEIS, polis, sub), exist_ok=True)
+
+    for agent in spec['agents']:
+        folder = agent['folder']
+        if folder in known:
+            print(f'{agent["name"]}: exists ({known[folder]["id"]})')
+        else:
+            ncl('groups', 'create', '--folder', folder, '--name', agent['name'])
+            print(f'{agent["name"]}: created')
+        group_dir = os.path.join(S.REPO, 'groups', folder)
+        for sub in ('work', 'memory'):
+            os.makedirs(os.path.join(group_dir, sub), exist_ok=True)
+        target = os.path.join(group_dir, 'instructions.prepend.md')
+        if force or not os.path.exists(target):
+            with open(target, 'w', encoding='utf-8') as out:
+                out.write(compose_instructions(spec, agent))
+            print('  instructions written')
+        else:
+            print('  instructions kept (use --force to rebuild from the template and the seed)')
+        if project_instructions(spec, agent, group_dir):
+            print('  project instructions written to memory/instructions.md')
+        copied = copy_missing(os.path.join(S.POLEIS, polis, 'seed', f'{agent["role"]}-memory'), os.path.join(group_dir, 'memory'))
+        if copied:
+            print(f'  memory: {copied} file(s) copied from the seed')
+
+    ids = {folder: g['id'] for folder, g in groups_by_folder().items()}
+    wanted_mounts = {a['folder']: [(host_path(spec, m['from']), m['as'], bool(m.get('rw'))) for m in a.get('mounts', [])]
+                     for a in spec['agents']}
+    for mounts in wanted_mounts.values():
+        for host, _name, _rw in mounts:
+            os.makedirs(host, exist_ok=True)
+    if allow_roots(polis, sorted({host for mounts in wanted_mounts.values() for host, _n, rw in mounts})):
+        print('mount allowlist extended')
+
+    for agent in spec['agents']:
+        group_id = ids[agent['folder']]
+        config = ncl('groups', 'config', 'get', group_id)
+        changed = apply_model_class(group_id, model_class(spec, agent), config)
+        missing = [p for p in agent.get('apt', []) if p not in (config.get('packages_apt') or [])]
+        for package in missing:
+            ncl('groups', 'config', 'add-package', '--id', group_id, '--apt', package)
+        wanted = {(host, name): rw for host, name, rw in wanted_mounts[agent['folder']]}
+        have = {(m.get('hostPath'), m.get('containerPath')): m.get('readonly') is False
+                for m in (config.get('additional_mounts') or [])}
+        for (host, name), rw in have.items():
+            if name == 'atlas':  # the shared knowledge folder belongs to atlas-knowledge
+                continue
+            if wanted.get((host, name)) != rw:
+                ncl('groups', 'config', 'remove-mount', '--id', group_id, '--host', host, '--container', name)
+                changed = True
+                print(f'  mount removed: {host} -> /workspace/extra/{name}')
+        for (host, name), rw in wanted.items():
+            if have.get((host, name)) == rw:
+                continue
+            ncl('groups', 'config', 'add-mount', '--id', group_id, '--host', host, '--container', name,
+                '--rw' if rw else '--ro')
+            changed = True
+            print(f'  mount added: {host} -> /workspace/extra/{name} ({"rw" if rw else "ro"})')
+        if changed:
+            check_writable(group_id, wanted)
+        if missing:
+            ncl('groups', 'restart', '--id', group_id, '--rebuild')
+            print(f'{agent["name"]}: packages added ({", ".join(missing)}), image rebuilt')
+        elif changed:
+            ncl('groups', 'restart', '--id', group_id)
+
+    archon = ids[spec['archon']['folder']]
+    links = [(ids[spec['parent']], polis, 'agent', archon), (archon, spec['parent'], 'agent', ids[spec['parent']])]
+    for helper in spec.get('helpers', []):
+        links += [(archon, helper['role'], 'agent', ids[helper['folder']]), (ids[helper['folder']], 'archon', 'agent', archon)]
+    if spec.get('peers'):  # helpers may talk to each other directly
+        for one in spec.get('helpers', []):
+            links += [(ids[one['folder']], other['role'], 'agent', ids[other['folder']])
+                      for other in spec.get('helpers', []) if other['folder'] != one['folder']]
+    have = destinations()
+    owner_chat = [d for (source, _n), d in have.items() if source == ids[spec['owner_via']] and d['target_type'] == 'channel']
+    if len(owner_chat) != 1:
+        sys.exit(f'"{spec["owner_via"]}" must have exactly one chat destination to copy for the Archon; found {len(owner_chat)}')
+    links.append((archon, 'owner', 'channel', owner_chat[0]['target_id']))
+    for source, name, kind, target in links:
+        existing = have.get((source, name))
+        if existing and existing['target_id'] == target:
+            continue
+        if existing:
+            sys.exit(f'destination "{name}" of {source} already points elsewhere; not touching it')
+        ncl('destinations', 'add', '--agent-group-id', source, '--local-name', name,
+            '--target-type', kind, '--target-id', target)
+        print(f'  destination added: {source} -> {name}')
+    if S.KNOWLEDGE_CMD:
+        subprocess.run([S.KNOWLEDGE_CMD, 'sync'], check=False)
+    print(f'polis "{polis}" is ready: {os.path.join(S.POLEIS, polis)}')
+
+
+def check_writable(group_id, wanted):
+    """Upstream `ncl groups config add-mount` only gained --rw with the Atlas patch: make sure it took."""
+    stored = {(m.get('hostPath'), m.get('containerPath')): m.get('readonly') is False
+              for m in (ncl('groups', 'config', 'get', group_id).get('additional_mounts') or [])}
+    lost = [name for (host, name), rw in wanted.items() if rw and not stored.get((host, name))]
+    if lost:
+        sys.exit(f'mounts {", ".join(lost)} were stored read-only: this NanoClaw build has no '
+                 '`ncl groups config add-mount --rw` (see docs/TEAMS.md, "Requirements")')
+
+
+# ── the list of poleis in the instructions of the orchestrator and the owner's agent ──
+
+def poleis_text(who):
+    known = groups_by_folder()
+    live = [load(p) for p in descriptions()]
+    live = [s for s in live if s['archon']['folder'] in known]
+    if who == 'orchestrator':
+        head = ('## Poleis\n\nA polis is a long-lived project inside Atlas with its own agents. Its lead is the Archon '
+                '(destination = the polis code); helpers talk only to their Archon. Agents of a polis have no personal '
+                'names. Hand work on a project to its Archon with `send_message`, once and whole: the goal and what '
+                'done looks like. The owner may also talk to every Archon directly. Pass an Archon\'s report on to '
+                'the owner when the task came through you, or when the Archon starts it with `For the owner:`. A '
+                'status note that is not for the owner, you keep.\n\n'
+                'Requests between poleis go through you. When a message from an Archon starts with '
+                '`For polis <code>:`, send the rest to that Archon unchanged, with the first line '
+                '`From polis <sender\'s code>:`. Do not ask the owner first and do not add tasks of your own. The '
+                'answer comes back the same way: pass it on to the Archon that asked. If the code is unknown or the '
+                'polis is paused, tell the asking Archon so. A request still unanswered goes into your next status '
+                'as one line.\n')
+        lines = [f'- `{s["polis"]}` — {s["title"]}: {s.get("summary") or "no summary"}{paused_note(s["polis"])}' for s in live]
+    else:
+        head = ('## Poleis\n\nSome of the owner\'s projects live in their own polis, led by an Archon. The owner can '
+                'talk to an Archon directly (where the install has the `/agent` command: `/agent <code>`). When the '
+                'owner asks you about such a project, answer what you know and point to the Archon; pass a task to '
+                f'it through `{S.PARENT}` only when asked.\n')
+        lines = [f'- `{s["polis"]}` — {s["title"]}: {s.get("summary") or "no summary"}{paused_note(s["polis"])}' for s in live]
+    return f'{BEGIN}\n{head}\n' + ('\n'.join(lines) if lines else '- none yet') + f'\n{END}'
+
+
+def paused_file(polis):
+    return os.path.join(S.POLEIS, polis, 'paused.json')
+
+
+def paused_note(polis):
+    return ' (PAUSED by the owner: send it no work; `atlas-polis resume` wakes it)' if os.path.exists(paused_file(polis)) else ''
+
+
+def register():
+    for folder, who in ((S.PARENT, 'orchestrator'), (S.OWNER_AGENT, 'personal')):
+        if not folder:
+            continue
+        path = os.path.join(S.REPO, 'groups', folder, 'instructions.prepend.md')
+        if not os.path.isfile(path):
+            print(f'{folder}: no instructions.prepend.md, list of poleis not written')
+            continue
+        text = open(path, encoding='utf-8').read()
+        block = poleis_text(who)
+        if BEGIN in text and END in text:
+            new = re.sub(re.escape(BEGIN) + r'.*?' + re.escape(END), lambda _m: block, text, flags=re.S)
+        else:
+            new = text.rstrip('\n') + '\n\n' + block + '\n'
+        if new != text:
+            with open(path + '.new', 'w', encoding='utf-8') as out:
+                out.write(new)
+            os.replace(path + '.new', path)
+            print(f'{folder}: list of poleis updated')
+        else:
+            print(f'{folder}: list of poleis already current')
+
+
+# ── pause / resume / archive ──
+
+def pause(polis):
+    spec = load(polis)
+    if os.path.exists(paused_file(polis)):
+        sys.exit(f'polis "{polis}" is already paused')
+    known = groups_by_folder()
+    ids = {a['folder']: known[a['folder']]['id'] for a in spec['agents'] if a['folder'] in known}
+    if not ids:
+        sys.exit(f'polis "{polis}" has no agents')
+    state = {'at': datetime.datetime.now().isoformat(timespec='seconds'), 'tasks': [], 'destination': None}
+    for task in ncl('tasks', 'list', '--all') or []:
+        if task.get('agent_group_id') in ids.values() and task.get('status') == 'pending':
+            ncl('tasks', 'pause', '--id', task['series_id'], '--group', task['agent_group_id'])
+            state['tasks'].append({'id': task['series_id'], 'group': task['agent_group_id']})
+            print(f'  task paused: {task["series_id"]}')
+    parent = known.get(spec['parent'])
+    link = destinations().get((parent['id'], polis)) if parent else None
+    if link:
+        ncl('destinations', 'remove', '--agent-group-id', parent['id'], '--local-name', polis)
+        state['destination'] = {'source': parent['id'], 'name': polis, 'type': link['target_type'], 'target': link['target_id']}
+        print(f'  {spec["parent"]} can no longer send it work')
+    with open(paused_file(polis), 'w') as out:
+        json.dump(state, out, indent=2)
+    for group_id in ids.values():
+        ncl('groups', 'restart', '--id', group_id)
+    register()
+    print(f'polis "{polis}" is paused ({len(state["tasks"])} tasks); `atlas-polis resume {polis}` wakes it')
+
+
+def resume(polis):
+    load(polis)
+    path = paused_file(polis)
+    if not os.path.exists(path):
+        sys.exit(f'polis "{polis}" is not paused')
+    state = json.load(open(path))
+    link = state.get('destination')
+    if link and (link['source'], link['name']) not in destinations():
+        ncl('destinations', 'add', '--agent-group-id', link['source'], '--local-name', link['name'],
+            '--target-type', link['type'], '--target-id', link['target'])
+        print('  the parent can send it work again')
+    for task in state.get('tasks', []):
+        ncl('tasks', 'resume', '--id', task['id'], '--group', task['group'])
+        print(f'  task resumed: {task["id"]}')
+    os.remove(path)
+    register()
+    print(f'polis "{polis}" is awake')
+
+
+def archive(polis, dry_run):
+    spec = load(polis)
+    dest = os.path.join(S.ARCHIVE, datetime.date.today().isoformat(), 'poleis')
+    target = os.path.join(dest, f'{polis}.tar.gz')
+    sources = [os.path.join(S.POLEIS, polis)] + [os.path.join(S.REPO, 'groups', a['folder']) for a in spec['agents']]
+    sources = [p for p in sources if os.path.exists(p)]
+    excludes = ['--exclude=node_modules', '--exclude=pw-browsers', '--exclude=ms-playwright', '--exclude=.cache']
+    print(f'archive: {target}')
+    for path in sources:
+        print(f'  {path}')
+    if dry_run:
+        print('dry run: nothing packed, nothing removed')
+        return
+    if os.path.exists(target):
+        sys.exit(f'{target} already exists')
+    os.makedirs(dest, exist_ok=True)
+    subprocess.run(['tar', 'czf', target, *excludes, '-C', '/', *[p.lstrip('/') for p in sources]], check=True)
+    subprocess.run(['tar', 'tzf', target], check=True, stdout=subprocess.DEVNULL)
+    print(f'packed: {os.path.getsize(target) // 1024} KB')
+    if any(a['folder'] in groups_by_folder() for a in spec['agents']):
+        remove(polis)
+    project = os.path.join(S.POLEIS, polis)
+    if os.path.exists(project):
+        shutil.move(project, os.path.join(dest, f'{polis}-folder'))
+    description = os.path.join(S.TEMPLATES, f'{polis}.json')
+    if os.path.exists(description):
+        shutil.move(description, os.path.join(dest, f'{polis}.json'))
+    register()
+    print(f'polis "{polis}" is archived in {dest}')
+
+
+# ── silent check ──
+
+def probe(polis, timeout=300):
+    spec = load(polis)
+    known = groups_by_folder()
+    archon = known.get(spec['archon']['folder'])
+    if not archon:
+        sys.exit(f'polis "{polis}" is not created')
+    folder = os.path.join(S.POLEIS, polis, 'shared', 'probe')
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
+    report = '/workspace/extra/polis/shared/probe/archon.md'
+    helpers = [h['role'] for h in spec.get('helpers', [])]
+    steps = [
+        'Silent system check of your polis, set by the operator. Send nothing to `owner` or to '
+        f'`{spec["parent"]}` about it, now or later. Missing repositories or files are fine: just report them.',
+        f'1. Write {report} with: `node --version`; `python3 --version` (or "absent"); whether HTTPS_PROXY is set '
+        '(yes/no, never its value); the entries of /workspace/extra/polis and of /workspace/agent/memory; whether you '
+        'can create and delete a file in /workspace/extra/polis/files (yes/no); the first heading of your project '
+        'instructions (the part after the line).',
+    ]
+    if helpers:
+        steps.append('2. Send each helper (' + ', '.join(f'`{h}`' for h in helpers) + ') this task: "Silent system '
+                     'check. Quote the first heading of /workspace/agent/memory/instructions.md (or say it is '
+                     'absent). Say whether /workspace/extra/shared is writable and /workspace/extra/files readable. '
+                     'Reply to archon in one message." Append each reply verbatim under "## <role> replied".')
+    steps.append(f'{len(steps)}. When everything is in the file, add a last line "PROBE DONE" and stop. '
+                 'End every turn of this check with <internal>…</internal> only.')
+    when = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=5)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    ncl('tasks', 'create', '--name', f'probe {polis}', '--group', archon['id'], '--process-after', when,
+        '--prompt', '\n\n'.join(steps))
+    started = time.time()
+    path = os.path.join(folder, 'archon.md')
+
+    def text():
+        return open(path, encoding='utf-8', errors='replace').read() if os.path.exists(path) else ''
+
+    while time.time() - started < timeout:
+        if 'PROBE DONE' in text():
+            break
+        time.sleep(5)
+    else:
+        print(f'probe: no "PROBE DONE" after {timeout} s; what is there:')
+    result = text()
+    print(result or '(no file)')
+    ok = 'PROBE DONE' in result
+    replied = [h for h in helpers if f'## {h} replied' in result]
+    shutil.rmtree(folder, ignore_errors=True)
+    print(f'probe: {"passed" if ok and len(replied) == len(helpers) else "FAILED"} in {int(time.time() - started)} s'
+          f'{"; helpers replied: " + ", ".join(replied) if helpers else ""}')
+    return ok and len(replied) == len(helpers)
+
+
+# ── import (root) ──
+
+CREDENTIAL_PATTERNS = [
+    ('GitHub token', r'\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})'),
+    ('Anthropic/OpenAI key', r'\bsk-(ant-)?[A-Za-z0-9_-]{20,}'),
+    ('Slack token', r'\bxox[abposr]-[A-Za-z0-9-]{10,}'),
+    ('AWS key', r'\bAKIA[0-9A-Z]{16}\b'),
+    ('Google API key', r'\bAIza[0-9A-Za-z_-]{35}\b'),
+    ('Telegram bot token', r'\b\d{8,10}:[A-Za-z0-9_-]{35}\b'),
+    ('private key', r'-----BEGIN [A-Z ]*PRIVATE KEY-----'),
+    ('JWT', r'\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'),
+    ('password in URL', r'[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]{4,}@'),
+    ('assigned secret', r'(?i)\b(password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\b["\']?\s*[:=]\s*["\']?'
+                        r'(?!unknown|none|null|\*|<|\$|\{|example|placeholder|xxx|\.\.\.|the |not |no )[^\s"\'<>]{8,}'),
+]
+PERSONAL_PATTERNS = [
+    ('card-like number', r'\b(?:\d[ -]?){15,18}\d\b'),
+    ('IBAN-like number', r'\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b'),
+]
+SECRET_FILES = re.compile(r'(^|/)(\.env(\..*)?|id_rsa|id_ed25519|.*\.pem|.*\.p12|.*\.pfx|.*\.key|credentials(\.json)?|'
+                          r'cookies?(\.txt|\.json|\.sqlite)?|.*\.kdbx)$', re.I)
+
+
+def luhn(digits):
+    total, parity = 0, len(digits) % 2
+    for i, ch in enumerate(digits):
+        d = int(ch)
+        if i % 2 == parity:
+            d = d * 2 - 9 if d > 4 else d * 2
+        total += d
+    return total % 10 == 0
+
+
+def unpack(archive, into):
+    with zipfile.ZipFile(archive) as z:
+        members = z.infolist()
+        if len(members) > MAX_FILES or sum(m.file_size for m in members) > MAX_BYTES:
+            sys.exit(f'archive too big: {len(members)} entries, limit {MAX_FILES} entries and {MAX_BYTES >> 20} MB')
+        for m in members:
+            name = m.filename
+            mode = (m.external_attr >> 16) & 0o170000
+            if name.startswith('/') or '\\' in name or any(part == '..' for part in name.split('/')):
+                sys.exit(f'archive entry with an unsafe path: {name!r}')
+            if mode == 0o120000:
+                sys.exit(f'archive entry is a symbolic link: {name!r}')
+        z.extractall(into)
+    for root, dirs, files in os.walk(into):
+        for name in dirs + files:
+            path = os.path.join(root, name)
+            if os.path.islink(path):
+                sys.exit(f'link in the archive: {os.path.relpath(path, into)}')
+            os.chmod(path, 0o755 if os.path.isdir(path) else 0o644)
+    entries = [e for e in os.listdir(into) if not e.startswith('__MACOSX')]
+    base = os.path.join(into, entries[0]) if len(entries) == 1 and os.path.isdir(os.path.join(into, entries[0])) else into
+    if not os.path.isfile(os.path.join(base, 'POLIS.md')):
+        sys.exit('POLIS.md not found at the top of the archive')
+    return base
+
+
+def scan(base, personal):
+    """Credential-like findings stop the import; personal-data findings are only listed. Values are never printed."""
+    stop, note = [], []
+
+    def check_lines(where, text, with_personal):
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for kind, pattern in CREDENTIAL_PATTERNS:
+                if re.search(pattern, line):
+                    stop.append(f'{where}:{lineno}: {kind}')
+            if not with_personal:
+                continue
+            for kind, pattern in PERSONAL_PATTERNS:
+                for match in re.finditer(pattern, line):
+                    if kind.startswith('card') and not luhn(re.sub(r'\D', '', match.group(0))):
+                        continue
+                    note.append(f'{where}:{lineno}: {kind}')
+
+    for root, dirs, files in os.walk(base):
+        dirs[:] = [d for d in dirs if d not in ('.git', 'node_modules', '__MACOSX')]
+        for name in files:
+            path = os.path.join(root, name)
+            rel = os.path.relpath(path, base)
+            if SECRET_FILES.search(rel):
+                stop.append(f'{rel}: a file of a kind that holds secrets')
+                continue
+            if name.endswith('.zip'):
+                with zipfile.ZipFile(path) as inner:
+                    for member in inner.infolist():
+                        if SECRET_FILES.search(member.filename):
+                            stop.append(f'{rel} → {member.filename}: a file of a kind that holds secrets')
+                            continue
+                        if member.is_dir() or member.file_size > 5 * 1024 * 1024:
+                            continue
+                        check_lines(f'{rel} → {member.filename}', inner.read(member).decode('utf-8', errors='replace'), False)
+                continue
+            try:
+                with open(path, 'rb') as raw:
+                    data = raw.read(20 * 1024 * 1024)
+            except OSError:
+                continue
+            if b'\0' in data[:4096]:
+                continue
+            check_lines(rel, data.decode('utf-8', errors='replace'), True)
+    if note and not personal:
+        stop += [f'{n} (the descriptor says personal_data is false)' for n in note]
+    return stop, note
+
+
+def descriptor(base):
+    text = open(os.path.join(base, 'POLIS.md'), encoding='utf-8').read()
+    found = re.search(r'```atlas-polis\s*\n(.*?)\n```', text, re.S)
+    if not found:
+        sys.exit('POLIS.md has no ```atlas-polis block')
+    try:
+        d = json.loads(found.group(1))
+    except ValueError as err:
+        sys.exit(f'the atlas-polis block is not valid JSON: {err}')
+    code = d.get('code', '')
+    if not CODE.fullmatch(code) or code in RESERVED | {S.PARENT, S.OWNER_AGENT}:
+        sys.exit(f'bad project code "{code}": lowercase latin letters, digits and dashes, 2-20 characters, not {sorted(RESERVED)}')
+    if not isinstance(d.get('title'), str) or not d['title'].strip():
+        sys.exit('the descriptor has no title')
+    for repo in d.get('repos') or []:
+        if not REPO_NAME.fullmatch(repo):
+            sys.exit(f'bad repository name "{repo}"')
+    packages = list(d.get('archon_apt') or []) + [p for h in d.get('helpers') or [] for p in h.get('apt') or []]
+    if not all(isinstance(p, str) and APT_NAME.fullmatch(p) for p in packages):
+        sys.exit('bad package name in the descriptor')
+    for h in d.get('helpers') or []:
+        if not ROLE.fullmatch(h.get('role', '')) or h['role'] == 'archon':
+            sys.exit(f'bad helper role "{h.get("role")}"')
+        if not os.path.isfile(os.path.join(S.TEMPLATES, f'{h["role"]}.md')):
+            sys.exit(f'the helper role "{h["role"]}" has no template yet: write polis-templates/{h["role"]}.md '
+                     '(see POLIS-RUNBOOK.md, "A new role"), then run import again')
+    roles = ['archon'] + [h['role'] for h in d.get('helpers') or []]
+    for s in d.get('services') or []:
+        if not HOST.fullmatch(str(s.get('host', ''))):
+            sys.exit(f'bad service host "{s.get("host")}"')
+        if s.get('for', 'archon') not in roles:
+            sys.exit(f'service {s.get("host")}: "for" must be one of {roles}')
+        if s.get('kind') and not KIND.fullmatch(str(s['kind'])):
+            sys.exit(f'service {s.get("host")}: kind must be basic, bearer or header:<name>')
+    return d
+
+
+def spec_from(d):
+    helpers = d.get('helpers') or []
+    archon_mounts = [{'from': 'polis', 'as': 'polis', 'rw': True}]
+    archon_mounts += [{'from': f'memory:{h["role"]}', 'as': f'{h["role"]}-memory', 'rw': True} for h in helpers]
+
+    def writes(h):
+        return bool(h.get('writes_code', h['role'] in WRITING_ROLES))
+
+    def helper_mounts(h):
+        repos = ({'from': 'polis/repos', 'as': 'polis/repos', 'rw': True} if writes(h)
+                 else {'from': 'polis/repos', 'as': 'repos'})
+        return [{'from': 'polis/files', 'as': 'files'}, repos,
+                {'from': 'polis/tools', 'as': 'tools'}, {'from': 'polis/shared', 'as': 'shared', 'rw': True}]
+
+    def helper(h):
+        out = {'role': h['role'], 'apt': h.get('apt') or [], 'mounts': helper_mounts(h)}
+        cls = h.get('class') or ROLE_CLASS.get(h['role'])
+        if cls:
+            out['class'] = cls
+        return out
+
+    spec = {
+        'polis': d['code'], 'title': d['title'].strip(), 'summary': (d.get('summary') or '').strip(),
+        'parent': S.PARENT, 'repos': d.get('repos') or [],
+        'services': [{k: s[k] for k in ('host', 'for', 'why', 'kind') if k in s} for s in d.get('services') or []],
+        'personal_data': bool(d.get('personal_data')), 'peers': bool(d.get('peers', len(helpers) > 1)),
+        'archon': {'apt': d.get('archon_apt') or [], 'mounts': archon_mounts},
+        'helpers': [helper(h) for h in helpers],
+    }
+    if S.OWNER_AGENT:
+        spec['owner_via'] = S.OWNER_AGENT
+    return spec
+
+
+def lay_out(base, code):
+    """Hand-over files to their places. Seed and hand-over are replaced; files/ only gains what is missing."""
+    polis = os.path.join(S.POLEIS, code)
+    for sub in SUBFOLDERS:
+        os.makedirs(os.path.join(polis, sub), exist_ok=True)
+    seed = os.path.join(polis, 'seed')
+    shutil.rmtree(seed)
+    os.makedirs(seed)
+    agents = os.path.join(base, 'agents')
+    for role in sorted(os.listdir(agents)) if os.path.isdir(agents) else []:
+        source = os.path.join(agents, role)
+        if os.path.isfile(os.path.join(source, 'instructions.md')):
+            shutil.copyfile(os.path.join(source, 'instructions.md'), os.path.join(seed, f'{role}.md'))
+        if os.path.isdir(os.path.join(source, 'memory')):
+            shutil.copytree(os.path.join(source, 'memory'), os.path.join(seed, f'{role}-memory'))
+    copied = copy_missing(os.path.join(base, 'files'), os.path.join(polis, 'files')) if os.path.isdir(os.path.join(base, 'files')) else 0
+    handoff = os.path.join(polis, 'handoff')
+    shutil.rmtree(handoff)
+    os.makedirs(handoff)
+    for entry in os.listdir(base):
+        if entry in ('agents', 'files'):
+            continue
+        source = os.path.join(base, entry)
+        (shutil.copytree if os.path.isdir(source) else shutil.copyfile)(source, os.path.join(handoff, entry))
+    return copied
+
+
+def as_user(*args, check=True):
+    env = [f'{k}={v}' for k, v in S.USER_ENV.items()]
+    done = subprocess.run(['runuser', '-u', S.USER, '--', 'env', '-i', *env, *args], cwd=S.REPO)
+    if check and done.returncode != 0:
+        sys.exit(f'step failed: {" ".join(args[:3])}')
+    return done.returncode
+
+
+def import_archive(archive, force, accepted):
+    timings = []
+    clock = time.time()
+
+    def lap(name):
+        nonlocal clock
+        now = time.time()
+        timings.append((name, now - clock))
+        clock = now
+
+    quarantine = tempfile.mkdtemp(prefix='atlas-import.')
+    try:
+        base = unpack(archive, quarantine)
+        d = descriptor(base)
+        stop, note = scan(base, bool(d.get('personal_data')))
+        stop = [s for s in stop if s.rsplit(': ', 1)[0] not in accepted]
+        lap('unpack and check')
+        if stop:
+            print('STOPPED: the archive holds what looks like credentials (values not shown):')
+            print('\n'.join(f'  {s}' for s in stop[:60]))
+            print('Nothing was created. Have the project remove them and send a new archive. A finding you have looked at '
+                  'and know to be harmless (a placeholder, code that asks for a password) can be passed with '
+                  '--accept "<file>:<line>" (repeatable); never pass a real credential.')
+            sys.exit(2)
+        if note:
+            print(f'personal data found and allowed by the descriptor: {len(note)} place(s), e.g. {note[0]}')
+        code = d['code']
+        target = os.path.join(S.TEMPLATES, f'{code}.json')
+        spec = spec_from(d)
+        if os.path.exists(target) and json.load(open(target)) != spec and not force:
+            sys.exit(f'{target} exists and differs; run again with --force to replace it')
+        if os.path.isdir(os.path.join(S.REPO, 'groups', f'{code}-archon')) and not os.path.exists(target):
+            sys.exit(f'an agent folder {code}-archon exists without a description; not touching it')
+        with open(target, 'w', encoding='utf-8') as out:
+            json.dump(spec, out, ensure_ascii=False, indent=2)
+            out.write('\n')
+        os.chown(target, S.UID, S.GID)
+        os.makedirs(S.POLEIS, exist_ok=True)
+        os.chown(S.POLEIS, S.UID, S.GID)
+        copied = lay_out(base, code)
+        subprocess.run(['chown', '-R', f'{S.USER}:', os.path.join(S.POLEIS, code)], check=True)
+        os.chmod(S.POLEIS, 0o750)
+        print(f'laid out: {os.path.join(S.POLEIS, code)} ({copied} project file(s) added)')
+        lap('lay out')
+    finally:
+        shutil.rmtree(quarantine, ignore_errors=True)
+
+    as_user(S.SELF, 'create', code, *(['--force'] if force else []))
+    lap('create agents')
+    if spec['repos']:
+        if os.path.exists(S.GITHUB_TOKEN):
+            subprocess.run([S.LOGIN, 'grant-github', code], check=True)
+        else:
+            print(f'GitHub: no stored sign-in; the owner runs `atlas-polis-login github` once, then '
+                  f'`atlas-polis-login grant-github {code}`')
+        lap('github')
+    as_user(S.SELF, 'register')
+    lap('register with the orchestrator')
+    passed = as_user(S.SELF, 'probe', code, check=False) == 0
+    lap('probe')
+    print('\ntimings: ' + ', '.join(f'{name} {seconds:.0f} s' for name, seconds in timings)
+          + f'; total {sum(s for _n, s in timings):.0f} s')
+    needs = [f'{s["host"]} for {s.get("for", "archon")} ({s.get("kind", "?")})' for s in spec['services']]
+    if needs:
+        print('credentials the owner still has to enter (atlas-polis-login secret <polis> <role>): ' + '; '.join(needs))
+    print(f'the Archon of "{code}" is ready; the owner can talk to it directly (where the install has it: /agent {code})')
+    sys.exit(0 if passed else 1)
+
+
+# ── show / remove ──
+
+def show():
+    known = groups_by_folder()
+    names = {g['id']: g['name'] for g in known.values()}
+    have = destinations()
+    for polis in descriptions():
+        spec = load(polis)
+        present = [a for a in spec['agents'] if a['folder'] in known]
+        state = f'{len(present)} of {len(spec["agents"])} agents' if present else 'not created'
+        paused = ', PAUSED' if os.path.exists(paused_file(polis)) else ''
+        print(f'{spec["polis"]} — {spec["title"]}: {state}{paused}; folder {os.path.join(S.POLEIS, spec["polis"])}')
+        if spec.get('repos'):
+            print(f'  repositories: {", ".join(spec["repos"])}')
+        for agent in present:
+            group = known[agent['folder']]
+            to = sorted(f'{name} ({names.get(d["target_id"], "owner chat" if d["target_type"] == "channel" else d["target_id"])})'
+                        for (source, name), d in have.items() if source == group['id'])
+            config = ncl('groups', 'config', 'get', group['id'])
+            print(f'  {agent["name"]} [{agent["role"]}] folder={agent["folder"]} id={group["id"]}')
+            print(f'    may write to: {", ".join(to) or "nobody"}')
+            for m in config.get('additional_mounts') or []:
+                print(f'    mount: {m.get("hostPath")} -> /workspace/extra/{m.get("containerPath")} ({"rw" if m.get("readonly") is False else "ro"})')
+            if config.get('packages_apt'):
+                print(f'    packages: {", ".join(config["packages_apt"])}')
+
+
+def remove(polis):
+    spec = load(polis)
+    known = groups_by_folder()
+    present = [a for a in spec['agents'] if a['folder'] in known]
+    if not present:
+        sys.exit(f'polis "{polis}" has no agents to remove')
+    dest = os.path.join(S.ARCHIVE, datetime.date.today().isoformat())
+    os.makedirs(os.path.join(dest, 'groups'), exist_ok=True)
+    os.makedirs(os.path.join(dest, 'v2-sessions'), exist_ok=True)
+    record_path = os.path.join(dest, 'agents.json')
+    record = json.load(open(record_path)) if os.path.exists(record_path) else {}
+    gone = {known[a['folder']]['id'] for a in present}
+    for (source, name), d in destinations().items():
+        if source not in gone and d['target_id'] in gone:
+            ncl('destinations', 'remove', '--agent-group-id', source, '--local-name', name)
+    for agent in present:
+        group = known[agent['folder']]
+        ncl('groups', 'delete', '--id', group['id'])
+        record[group['id']] = {'name': agent['name']}
+        for source, target in ((os.path.join(S.REPO, 'groups', agent['folder']), os.path.join(dest, 'groups', agent['folder'])),
+                               (os.path.join(S.REPO, 'data', 'v2-sessions', group['id']), os.path.join(dest, 'v2-sessions', group['id']))):
+            if os.path.exists(source) and not os.path.exists(target):
+                shutil.move(source, target)
+        print(f'{agent["name"]}: removed, files moved to {dest}')
+    json.dump(record, open(record_path, 'w'), ensure_ascii=False, indent=2)
+    allow_roots(polis, [])
+    register()
+    print(f'the project folder is left in place: {os.path.join(S.POLEIS, polis)}')
+    print(f'the description stays in {os.path.join(S.TEMPLATES, polis + ".json")}: delete it (and run `register`) '
+          'if the polis is gone for good')
+
+
+def main():
+    sys.stdout.reconfigure(line_buffering=True)
+    ap = argparse.ArgumentParser(prog='atlas-polis', description=__doc__.split('\n\n')[0],
+                                 epilog='See the top of this script or docs/TEAMS.md for details.')
+    sub = ap.add_subparsers(dest='verb', required=True)
+    i = sub.add_parser('import', help='ROOT: add a polis from a hand-over archive')
+    i.add_argument('archive'); i.add_argument('--force', action='store_true')
+    i.add_argument('--accept', action='append', default=[], metavar='FILE:LINE')
+    c = sub.add_parser('create', help='create the polis in polis-templates/<polis>.json')
+    c.add_argument('polis'); c.add_argument('--force', action='store_true')
+    d = sub.add_parser('render', help='compose the instructions only; touches nothing')
+    d.add_argument('polis', help='a polis code or a path to a description .json'); d.add_argument('--out', metavar='DIR')
+    sub.add_parser('register', help='rewrite the list of poleis for the orchestrator and the owner agent')
+    sub.add_parser('probe', help='silent check of a polis').add_argument('polis')
+    sub.add_parser('show', help='the poleis that exist')
+    sub.add_parser('remove', help='delete the agents of a polis').add_argument('polis')
+    sub.add_parser('pause', help='put a polis to sleep').add_argument('polis')
+    sub.add_parser('resume', help='wake a paused polis').add_argument('polis')
+    a = sub.add_parser('archive', help='pack, remove and put away a polis')
+    a.add_argument('polis'); a.add_argument('--dry-run', action='store_true')
+    args = ap.parse_args()
+    settings()
+    root = os.geteuid() == 0
+    if args.verb == 'render':
+        sys.exit(0 if render(args.polis, args.out) else 1)
+    if args.verb == 'import':
+        if not root:
+            sys.exit('import runs as root (it hands the archive over to the NanoClaw user and may grant GitHub access)')
+        import_archive(args.archive, args.force, set(args.accept))
+        return
+    if root:
+        sys.exit(f'run as the NanoClaw user ({S.USER}), not root')
+    if args.verb == 'create':
+        create(args.polis, args.force)
+    elif args.verb == 'register':
+        register()
+    elif args.verb == 'probe':
+        sys.exit(0 if probe(args.polis) else 1)
+    elif args.verb == 'show':
+        show()
+    elif args.verb == 'pause':
+        pause(args.polis)
+    elif args.verb == 'resume':
+        resume(args.polis)
+    elif args.verb == 'archive':
+        archive(args.polis, args.dry_run)
+    else:
+        remove(args.polis)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,85 @@
+{
+  "_note": "A sample polis description. Copy it to polis-templates/<code>.json, set \"polis\" to <code> and edit it; then run `atlas-polis render <code>` and `atlas-polis create <code>`. This file itself is never created.",
+  "polis": "orbit",
+  "title": "Orbit CRM",
+  "summary": "a small web CRM for a sales team: contacts, deals, a pipeline board and a public API",
+  "repos": ["your-org/orbit-crm"],
+  "services": [
+    {
+      "host": "api.mail-provider.example",
+      "for": "porthmeus",
+      "why": "the transactional mail API the CRM sends notifications through; used by the integration builder for tests",
+      "kind": "bearer"
+    }
+  ],
+  "personal_data": false,
+  "peers": true,
+  "archon": {
+    "apt": ["python3"],
+    "mounts": [
+      { "from": "polis", "as": "polis", "rw": true },
+      { "from": "memory:tekton", "as": "tekton-memory", "rw": true },
+      { "from": "memory:porthmeus", "as": "porthmeus-memory", "rw": true },
+      { "from": "memory:zographos", "as": "zographos-memory", "rw": true },
+      { "from": "memory:phylax", "as": "phylax-memory", "rw": true },
+      { "from": "memory:elenchos", "as": "elenchos-memory", "rw": true }
+    ]
+  },
+  "helpers": [
+    {
+      "role": "tekton",
+      "class": "builder",
+      "apt": ["python3"],
+      "mounts": [
+        { "from": "polis/files", "as": "files" },
+        { "from": "polis/repos", "as": "polis/repos", "rw": true },
+        { "from": "polis/tools", "as": "tools" },
+        { "from": "polis/shared", "as": "shared", "rw": true }
+      ]
+    },
+    {
+      "role": "porthmeus",
+      "class": "doer-code",
+      "apt": [],
+      "mounts": [
+        { "from": "polis/files", "as": "files" },
+        { "from": "polis/repos", "as": "polis/repos", "rw": true },
+        { "from": "polis/tools", "as": "tools" },
+        { "from": "polis/shared", "as": "shared", "rw": true }
+      ]
+    },
+    {
+      "role": "zographos",
+      "class": "designer",
+      "apt": [],
+      "mounts": [
+        { "from": "polis/files", "as": "files" },
+        { "from": "polis/repos", "as": "polis/repos", "rw": true },
+        { "from": "polis/tools", "as": "tools" },
+        { "from": "polis/shared", "as": "shared", "rw": true }
+      ]
+    },
+    {
+      "role": "phylax",
+      "class": "specialist",
+      "apt": [],
+      "mounts": [
+        { "from": "polis/files", "as": "files" },
+        { "from": "polis/repos", "as": "repos" },
+        { "from": "polis/tools", "as": "tools" },
+        { "from": "polis/shared", "as": "shared", "rw": true }
+      ]
+    },
+    {
+      "role": "elenchos",
+      "class": "tester",
+      "apt": ["python3", "xvfb"],
+      "mounts": [
+        { "from": "polis/files", "as": "files" },
+        { "from": "polis/repos", "as": "repos" },
+        { "from": "polis/tools", "as": "tools" },
+        { "from": "polis/shared", "as": "shared", "rw": true }
+      ]
+    }
+  ]
+}
