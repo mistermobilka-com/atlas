@@ -62,3 +62,7 @@ forks.md
 # Library templates copied in by setup or create_agent are install state.
 /templates/*
 !/templates/README.md
+
+# Atlas layer: the local config (see atlas.config.example.json) and the demo files of deploy/dashboard/mock.py
+atlas.config.json
+/deploy/dashboard/*.json

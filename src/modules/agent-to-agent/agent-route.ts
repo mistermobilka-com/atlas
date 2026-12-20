@@ -19,6 +19,7 @@
  * core throws with a "module not installed" message so retry → mark failed.
  */
 import { AnchoredDir, copyRegularFile } from '../../anchored-dir.js';
+import { recordFlow } from '../../atlas-live.js';
 import { fenceForCard, quoteForCard } from '../../card-text.js';
 import { MAX_CARD_QUESTION_LENGTH } from '../../channels/ask-question.js';
 import { inboxFolderName, isSafeAttachmentName } from '../../attachment-safety.js';
@@ -324,6 +325,8 @@ async function performAgentRoute(
       content: forwardedContent,
       sourceSessionId: session.id,
     });
+    // Atlas layer: the live dashboard draws this hand-over.
+    recordFlow(session.agent_group_id, targetAgentGroupId, a2aMsgId);
     log.info('Agent message routed', {
       from: session.agent_group_id,
       to: targetAgentGroupId,

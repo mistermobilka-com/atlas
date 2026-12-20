@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""Details for the Atlas dashboard: writes data/dashboard/details.json. No model is called.
+
+  atlas-dashboard           write details.json (every 5 minutes by atlas-dashboard.timer, as the host's user)
+  atlas-dashboard --print   print it instead
+
+Tokens per hour (last 24 hours) and per day (last 7), and dollars per model, project and agent for today, this week
+and this month, all from the agents' own Claude Code transcripts (data/v2-sessions/*/.claude-shared/projects/**.jsonl,
+one `usage` block per model request). Prices: `prices` in atlas.config.json (USD per million tokens per model id),
+else the table below. "Today", "this week" and "this month" are in the config `timezone` (default UTC); the week
+is the current weekly plan window when data/plan-usage.json knows it, else from Monday. Agents billed with an API key:
+`agents.apiKey` in the config (ids or folders) plus the keys of data/onecli/agent-credentials.json, if any.
+Plan limits come from data/plan-usage.json and open pull requests from data/open-prs.json, when those exist.
+Parsed transcripts are cached in data/dashboard/usage-cache.json (re-read only when a file changes).
+
+The repo is found from this script's real location (deploy/dashboard/ inside it; a symlink works) or ATLAS_REPO.
+The live part of the page (live.json) is written by the host every second.
+"""
+import collections, datetime, glob, json, os, re, sqlite3, sys, time, zoneinfo
+
+
+def find_repo():
+    env = os.environ.get('ATLAS_REPO')
+    if env:
+        return os.path.abspath(env)
+    here = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+    if os.path.exists(os.path.join(here, 'package.json')) and os.path.isdir(os.path.join(here, 'src')):
+        return here
+    raise SystemExit('atlas-dashboard: set ATLAS_REPO to the NanoClaw repo (the script is not inside it)')
+
+
+REPO = find_repo()
+DATA = os.path.join(REPO, 'data')
+OUT = os.path.join(DATA, 'dashboard', 'details.json')
+CACHE = os.path.join(DATA, 'dashboard', 'usage-cache.json')
+OPEN_PRS = os.path.join(DATA, 'open-prs.json')
+PLAN_USAGE = os.path.join(DATA, 'plan-usage.json')
+POLIS_TEMPLATES = os.path.join(REPO, 'deploy', 'polis-templates')
+CONFIG = os.environ.get('ATLAS_CONFIG') or os.path.join(REPO, 'atlas.config.json')
+NO_PROJECT = 'No project'
+BUCKET_S = 900  # 15 minutes: lines up with local midnight in every time zone
+COUNTERS = ('requests', 'input', 'output', 'cache_read', 'cache_write', 'cache_write_1h')
+WINDOW_NAMES = {'five_hour': '5 hours', 'seven_day': 'Week', 'seven_day_opus': 'Week Opus',
+                'seven_day_sonnet': 'Week Sonnet', 'seven_day_oauth_apps': 'Week, apps', 'overage': 'Over the limit'}
+# USD per million tokens, standard rates. cache_write is the 5-minute cache write, cache_write_1h the 1-hour one.
+# Check the current prices at https://platform.claude.com/docs/en/about-claude/pricing and override them with
+# `prices` in atlas.config.json.
+DEFAULT_PRICES = {
+    'claude-fable-5-2': {'input': 8, 'output': 40, 'cache_read': 0.2, 'cache_write': 10, 'cache_write_1h': 16},
+    'claude-opus-5-5': {'input': 4, 'output': 20, 'cache_read': 0.2, 'cache_write': 5, 'cache_write_1h': 8},
+    'claude-sonnet-5-5': {'input': 2, 'output': 10, 'cache_read': 0.1, 'cache_write': 2.5, 'cache_write_1h': 4},
+    'claude-haiku-5-5': {'input': 0.1, 'output': 0.5, 'cache_read': 0.01, 'cache_write': 0.125, 'cache_write_1h': 0.2},
+}
+
+
+def load_config():
+    try:
+        with open(CONFIG) as f:
+            raw = json.load(f)
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def zone(config):
+    try:
+        return zoneinfo.ZoneInfo(str(config.get('timezone') or 'UTC'))
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError):
+        return zoneinfo.ZoneInfo('UTC')
+
+
+def prices_of(config):
+    prices = dict(DEFAULT_PRICES)
+    for model, p in (config.get('prices') or {}).items():
+        if isinstance(p, dict) and isinstance(p.get('input'), (int, float)) and isinstance(p.get('output'), (int, float)):
+            prices[model] = p
+    return prices
+
+
+def model_label(model):
+    m = re.fullmatch(r'claude-([a-z]+)-(\d+)(?:-(\d+))?', model or '')
+    if not m:
+        return model or 'unknown'
+    return f"{m.group(1).capitalize()} {m.group(2)}{'.' + m.group(3) if m.group(3) else ''}"
+
+
+def parse_ts(value):
+    try:
+        return datetime.datetime.fromisoformat(str(value).replace('Z', '+00:00')).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def parse_file(path):
+    """{bucket start: {model: [requests, input, output, cache_read, cache_write, cache_write_1h]}}, one count per
+    request (a request is logged on several lines with the same id and usage)."""
+    buckets, seen = {}, set()
+    with open(path, errors='replace') as f:
+        for line in f:
+            if '"usage"' not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if d.get('type') != 'assistant':
+                continue
+            message = d.get('message') or {}
+            usage = message.get('usage')
+            key = d.get('requestId') or message.get('id') or d.get('uuid')
+            if not isinstance(usage, dict) or key in seen:
+                continue
+            seen.add(key)
+            ts = parse_ts(d.get('timestamp'))
+            if not ts:
+                continue
+            model = message.get('model') or 'unknown'
+            if model == '<synthetic>':
+                continue
+            written = usage.get('cache_creation_input_tokens') or 0
+            one_hour = min(written, ((usage.get('cache_creation') or {}).get('ephemeral_1h_input_tokens') or 0))
+            row = buckets.setdefault(str(int(ts // BUCKET_S * BUCKET_S)), {}).setdefault(model, [0] * 6)
+            for i, v in enumerate((1, usage.get('input_tokens') or 0, usage.get('output_tokens') or 0,
+                                   usage.get('cache_read_input_tokens') or 0, written - one_hour, one_hour)):
+                row[i] += v
+    return buckets
+
+
+def collect(since_ts):
+    """[(group id, bucket start, model, counters)] from every transcript touched since `since_ts`."""
+    try:
+        with open(CACHE) as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    fresh, out = {}, []
+    tail = os.path.join(DATA, 'v2-sessions', '*', '.claude-shared', 'projects', '*', '*.jsonl')
+    for path in glob.glob(tail):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if st.st_mtime < since_ts:
+            continue
+        hit = cache.get(path)
+        if hit and hit.get('size') == st.st_size and hit.get('mtime') == st.st_mtime:
+            buckets = hit['buckets']
+        else:
+            try:
+                buckets = parse_file(path)
+            except OSError:
+                continue
+        fresh[path] = {'size': st.st_size, 'mtime': st.st_mtime, 'buckets': buckets}
+        group = os.path.relpath(path, os.path.join(DATA, 'v2-sessions')).split(os.sep)[0]
+        for start, models in buckets.items():
+            if int(start) + BUCKET_S <= since_ts:
+                continue
+            for model, c in models.items():
+                out.append((group, int(start), model, dict(zip(COUNTERS, c))))
+    try:
+        os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+        with open(CACHE + '.new', 'w') as f:
+            json.dump(fresh, f)
+        os.replace(CACHE + '.new', CACHE)
+    except OSError:
+        pass
+    return out
+
+
+def agent_groups():
+    """{id: (name, folder)} from the central DB, read-only."""
+    try:
+        db = sqlite3.connect(f'file:{DATA}/v2.db?mode=ro', uri=True)
+        try:
+            return {gid: (re.sub(r'\s*·.*$', '', name or gid), folder or '')
+                    for gid, name, folder in db.execute('select id, name, folder from agent_groups')}
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return {}
+
+
+def keyed_agents(config, groups):
+    wanted = {x for x in ((config.get('agents') or {}).get('apiKey') or []) if isinstance(x, str)}
+    keyed = set(wanted) | {gid for gid, (_, folder) in groups.items() if folder in wanted}
+    try:
+        with open(os.path.join(DATA, 'onecli', 'agent-credentials.json')) as f:
+            agents = json.load(f).get('agents')
+        if isinstance(agents, dict):
+            keyed.update(agents)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return keyed
+
+
+def parts(p, c):
+    """Dollars of one model's use split into input, output, cache write (5 min and 1 hour) and cache read."""
+    one_hour = p.get('cache_write_1h', p.get('input', 0) * 2)
+    return {'input': c['input'] * p.get('input', 0) / 1_000_000,
+            'output': c['output'] * p.get('output', 0) / 1_000_000,
+            'cache_write': (c['cache_write'] * p.get('cache_write', p.get('input', 0) * 1.25)
+                            + c['cache_write_1h'] * one_hour) / 1_000_000,
+            'cache_read': c['cache_read'] * p.get('cache_read', 0) / 1_000_000}
+
+
+def money(rows, prices, keyed, start, end):
+    """Dollars per model (subscription and key apart), per part and per agent group, for [start, end)."""
+    sub, key = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
+    split_all, by_group = collections.Counter(), collections.Counter()
+    for group, t, model, c in rows:
+        if not start <= t < end:
+            continue
+        side = key if group in keyed else sub
+        side[model]['requests'] += c['requests']
+        p = prices.get(model)
+        if p:
+            split = parts(p, c)
+            usd = sum(split.values())
+            side[model]['usd'] += usd
+            split_all.update(split)
+            by_group[group] += usd
+    listing = lambda side: [{'model': model_label(m), 'usd': round(c['usd'], 4), 'requests': c['requests']}
+                            for m, c in sorted(side.items(), key=lambda i: (-i[1]['usd'], -i[1]['requests']))]
+    return listing(sub), listing(key), split_all, by_group
+
+
+def polis_titles():
+    titles = {}
+    for path in glob.glob(os.path.join(POLIS_TEMPLATES, '*.json')):
+        code = os.path.basename(path)[:-5]
+        try:
+            with open(path) as f:
+                titles[code] = json.load(f).get('title') or code
+        except (OSError, ValueError, AttributeError):
+            titles[code] = code
+    return titles
+
+
+def projects(by_group, groups, titles):
+    totals = collections.Counter()
+    codes = sorted(titles, key=len, reverse=True)
+    for group, usd in by_group.items():
+        folder = groups.get(group, ('', ''))[1]
+        code = next((c for c in codes if folder.startswith(c + '-')), None)
+        totals[titles[code] if code else NO_PROJECT] += usd
+    return [{'name': n, 'usd': round(u, 4)} for n, u in sorted(totals.items(), key=lambda i: (i[0] == NO_PROJECT, -i[1]))]
+
+
+def plan_usage():
+    try:
+        with open(PLAN_USAGE) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def limits(plan):
+    if not plan or time.time() - (plan.get('checkedAt') or 0) / 1000 > 15 * 60:
+        return None
+    windows = []
+    for key, w in (plan.get('windows') or {}).items():
+        if not isinstance(w, dict) or not isinstance(w.get('utilization'), (int, float)):
+            continue
+        name = WINDOW_NAMES.get(key) or ('Week ' + key[6:] if key.startswith('model:') else key)
+        windows.append({'name': name, 'percent': round(w['utilization'] * 100, 1), 'resetsAt': w.get('resetsAt')})
+    order = list(WINDOW_NAMES.values())
+    windows.sort(key=lambda w: (order.index(w['name']) if w['name'] in order else len(order), w['name']))
+    return {'windows': windows}
+
+
+def prs():
+    try:
+        with open(OPEN_PRS) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    return [{k: p.get(k) for k in ('project', 'repo', 'number', 'title', 'url', 'checks')}
+            for p in (data.get('prs') or []) if isinstance(p, dict)]
+
+
+def week_start(now, tz, plan):
+    """Start of the current weekly plan window (the seven-day reset minus 7 days), rolled forward a week at a time
+    when old; without it Monday 00:00."""
+    try:
+        resets = plan['windows']['seven_day']['resetsAt'] / 1000
+        while resets <= now:
+            resets += 7 * 86400
+        return datetime.datetime.fromtimestamp(resets - 7 * 86400, tz)
+    except (KeyError, TypeError):
+        today = datetime.datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
+        return today - datetime.timedelta(days=today.weekday())
+
+
+def cost_block(label, start, sub, key, split, by_group, groups, titles):
+    since = '' if label == 'today' else ' · since ' + (start.strftime('%-d %b') if label == 'this month'
+                                                         else start.strftime('%a %-d %b, %H:%M'))
+    return {'period': label + since, 'from': int(start.timestamp() * 1000), 'subscription': sub, 'apiKey': key,
+            'projects': projects(by_group, groups, titles),
+            'parts': {'input': round(split['input'], 4), 'output': round(split['output'], 4),
+                      'cacheWrite': round(split['cache_write'], 4), 'cacheRead': round(split['cache_read'], 4)}}
+
+
+def build():
+    config = load_config()
+    tz = zone(config)
+    now = time.time()
+    plan = plan_usage()
+    today = datetime.datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
+    week = week_start(now, tz, plan)
+    month = today.replace(day=1)
+    seven = today - datetime.timedelta(days=6)
+    since = min(month, week, seven).timestamp()
+    details = {'generatedAt': int(now * 1000), 'timezone': str(tz), 'hours': [], 'days': [], 'cost': None,
+               'limits': limits(plan), 'prs': prs(), 'watchdog': [], 'agentsToday': {},
+               'today': {'tokens': 0, 'usd': None}}
+    try:
+        rows = collect(since)
+        groups = agent_groups()
+        prices = prices_of(config)
+        keyed = keyed_agents(config, groups)
+        titles = polis_titles()
+        # Hours: the last 24 full and running UTC hours, the busiest agent of each.
+        hour0 = int(now // 3600 * 3600)
+        hours = collections.OrderedDict((h, collections.Counter()) for h in range(hour0 - 23 * 3600, hour0 + 1, 3600))
+        leaders = collections.defaultdict(collections.Counter)
+        days = collections.OrderedDict(((seven + datetime.timedelta(days=i)).strftime('%Y-%m-%d'), 0) for i in range(7))
+        for group, t, model, c in rows:
+            tokens = c['input'] + c['output'] + c['cache_read'] + c['cache_write'] + c['cache_write_1h']
+            h = t // 3600 * 3600
+            if h in hours:
+                hours[h].update(c)
+                leaders[h][group] += tokens
+            day = datetime.datetime.fromtimestamp(t, tz).strftime('%Y-%m-%d')
+            if day in days:
+                days[day] += tokens
+        for h, c in hours.items():
+            top = leaders[h].most_common(1)
+            details['hours'].append({
+                'start': h * 1000, 'input': c['input'] + c['cache_write'] + c['cache_write_1h'],
+                'output': c['output'], 'cacheRead': c['cache_read'], 'requests': c['requests'],
+                'leader': groups.get(top[0][0], (top[0][0], ''))[0] if top else None})
+        sub, key, split, by_group = money(rows, prices, keyed, today.timestamp(), now + 1)
+        details['agentsToday'] = {g: round(u, 4) for g, u in by_group.items() if u >= 0.0001}
+        details['today'] = {'tokens': days.get(today.strftime('%Y-%m-%d'), 0), 'usd': round(sum(split.values()), 4)}
+        details['cost'] = cost_block('today', today, sub, key, split, by_group, groups, titles)
+        details['costs'] = {'today': details['cost']}
+        for name, start, label in (('week', week, 'this week'), ('month', month, 'this month')):
+            s2, k2, p2, g2 = money(rows, prices, keyed, start.timestamp(), now + 1)
+            details['costs'][name] = cost_block(label, start, s2, k2, p2, g2, groups, titles)
+        for day, tokens in days.items():
+            start = datetime.datetime.fromisoformat(day).replace(tzinfo=tz)
+            end = start + datetime.timedelta(days=1)
+            _, _, p2, _ = money(rows, prices, keyed, start.timestamp(), end.timestamp())
+            details['days'].append({'day': day, 'tokens': tokens, 'usd': round(sum(p2.values()), 4)})
+    except Exception as err:  # The page shows the error instead of stale numbers.
+        details['error'] = f'{type(err).__name__}: {err}'[:200]
+    return details
+
+
+def main():
+    details = build()
+    if '--print' in sys.argv:
+        print(json.dumps(details, ensure_ascii=False, indent=1))
+        return
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    with open(OUT + '.new', 'w') as f:
+        json.dump(details, f, ensure_ascii=False)
+    os.replace(OUT + '.new', OUT)
+
+
+if __name__ == '__main__':
+    main()

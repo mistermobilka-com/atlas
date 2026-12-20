@@ -1,0 +1,46 @@
+{
+  "timezone": "UTC",
+  "dashboard": {
+    "bind": "127.0.0.1",
+    "port": 10260,
+    "allowedLogins": [],
+    "includePeopleInFeed": false
+  },
+  "owner": {
+    "channel": "telegram",
+    "platformId": "telegram:123456789"
+  },
+  "roles": {
+    "orchestrator": "Nous",
+    "lead": "Archon",
+    "builder": "Tekton",
+    "integrator": "Porthmeus",
+    "designer": "Zographos",
+    "writer": "Rhetor",
+    "security": "Phylax",
+    "tester": "Elenchos",
+    "researcher": "Skopos"
+  },
+  "agents": {
+    "orchestrator": "orchestrator",
+    "personal": [
+      "main"
+    ],
+    "people": [],
+    "apiKey": []
+  },
+  "autoCompact": {
+    "enabled": true,
+    "leadMinutes": 5,
+    "minTokens": 60000
+  },
+  "prices": {
+    "claude-opus-5-5": {
+      "input": 4,
+      "output": 20,
+      "cache_read": 0.2,
+      "cache_write": 5,
+      "cache_write_1h": 8
+    }
+  }
+}

@@ -1,0 +1,18 @@
+[Unit]
+Description=Atlas: dashboard web server (dashboard.bind / dashboard.port in atlas.config.json)
+# When dashboard.bind is a Tailscale address, start after Tailscale is up.
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+# Run as the user that owns the NanoClaw repo (the host's user): it reads data/dashboard and the host's chat socket.
+User=nanoclaw
+# Set ATLAS_REPO when the script is installed as a copy outside the repo (a symlink finds the repo by itself).
+#Environment=ATLAS_REPO=/path/to/nanoclaw
+#Environment=ATLAS_PAUSE_CMD=/path/to/nanoclaw/deploy/atlas-pause
+ExecStart=/usr/local/bin/atlas-dashboard-web
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Atlas: dashboard details (data/dashboard/details.json)
+
+[Service]
+Type=oneshot
+# Run as the user that owns the NanoClaw repo (the host's user).
+User=nanoclaw
+# Set ATLAS_REPO when the script is installed as a copy outside the repo (a symlink finds the repo by itself).
+#Environment=ATLAS_REPO=/path/to/nanoclaw
+ExecStart=/usr/local/bin/atlas-dashboard

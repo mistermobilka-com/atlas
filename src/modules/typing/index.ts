@@ -97,6 +97,39 @@ function isHeartbeatFresh(agentGroupId: string, sessionId: string): boolean {
   }
 }
 
+/**
+ * Atlas layer: observers told when an agent starts working on a message, when something is delivered to a chat,
+ * and when the typing refresh stops. The live dashboard (src/atlas-live.ts) uses them to draw the owner's
+ * hand-overs. They see the same lifecycle as the typing indicator; their errors are swallowed.
+ */
+export interface WorkStatusListener {
+  started(target: {
+    sessionId: string;
+    agentGroupId: string;
+    channelType: string;
+    platformId: string;
+    threadId: string | null;
+  }): void;
+  delivered(sessionId: string, platformId?: string): void;
+  stopped(sessionId: string): void;
+}
+
+const statusObservers = new Set<WorkStatusListener>();
+
+export function addWorkStatusObserver(observer: WorkStatusListener): void {
+  statusObservers.add(observer);
+}
+
+function notifyStatus(call: (listener: WorkStatusListener) => void): void {
+  for (const listener of statusObservers) {
+    try {
+      call(listener);
+    } catch {
+      // Best-effort, like typing.
+    }
+  }
+}
+
 export function startTypingRefresh(
   sessionId: string,
   agentGroupId: string,
@@ -105,6 +138,7 @@ export function startTypingRefresh(
   threadId: string | null,
   instance?: string,
 ): void {
+  notifyStatus((l) => l.started({ sessionId, agentGroupId, channelType, platformId, threadId }));
   const existing = typingRefreshers.get(sessionId);
   if (existing) {
     // Already refreshing. Fire an immediate tick for the new inbound
@@ -170,13 +204,15 @@ export function startTypingRefresh(
  * has a chance to visually clear before the agent's next SDK event
  * pushes it back on. No-op if no refresh is active for this session.
  */
-export function pauseTypingRefreshAfterDelivery(sessionId: string): void {
+export function pauseTypingRefreshAfterDelivery(sessionId: string, platformId?: string): void {
+  notifyStatus((l) => l.delivered(sessionId, platformId));
   const entry = typingRefreshers.get(sessionId);
   if (!entry) return;
   entry.pausedUntil = Date.now() + POST_DELIVERY_PAUSE_MS;
 }
 
 export function stopTypingRefresh(sessionId: string): void {
+  notifyStatus((l) => l.stopped(sessionId));
   const entry = typingRefreshers.get(sessionId);
   if (!entry) return;
   clearInterval(entry.interval);

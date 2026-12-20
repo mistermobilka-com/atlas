@@ -413,7 +413,7 @@ async function completeDelivery(
   );
   await clearAttemptRow(msg.id);
   if (msg.kind !== 'system' && msg.channelType !== 'agent') {
-    pauseTypingRefreshAfterDelivery(session.id);
+    pauseTypingRefreshAfterDelivery(session.id, msg.platformId ?? undefined);
     if (msg.kind !== 'task_log') {
       // Cross-session context: echo the delivered reply into the
       // conversation's recently active sibling sessions. Unawaited — the
