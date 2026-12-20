@@ -10,9 +10,9 @@ body:
       value: |
         Search existing issues before opening a new report.
 
-        For setup or usage problems, start with [Troubleshooting](https://docs.nanoclaw.dev/operate/troubleshooting) or ask in [GitHub Discussions](https://github.com/nanocoai/nanoclaw/discussions).
+        For setup or usage problems, start with [Troubleshooting](https://docs.nanoclaw.dev/operate/troubleshooting) (NanoClaw core), or ask in the [NanoClaw Discord](https://discord.gg/VDdww8qS42).
 
-        If this could be an exploitable vulnerability, [report it privately](https://github.com/nanocoai/nanoclaw/security/advisories/new).
+        If this could be an exploitable vulnerability, [report it privately](https://github.com/mistermobilka-com/atlas/security/advisories/new).
 
         ### Required information
 
