@@ -10,6 +10,11 @@ const state = vi.hoisted(() => ({
 }));
 vi.mock('./backfill-container-configs.js', () => ({ backfillContainerConfigs: vi.fn() }));
 vi.mock('./config.js', () => ({ CENTRAL_DB_PATH: ':memory:' }));
+// The Atlas layer's start hooks are not part of the ordering under test.
+vi.mock('./atlas-live.js', () => ({ startAtlasLive: vi.fn() }));
+vi.mock('./atlas-compact.js', () => ({ startAutoCompact: vi.fn() }));
+vi.mock('./atlas-dashboard-chat.js', () => ({ startDashboardChat: async () => {}, stopDashboardChat: async () => {} }));
+vi.mock('./atlas-limit-resume.js', () => ({ startLimitResume: vi.fn(), stopLimitResume: vi.fn() }));
 vi.mock('./circuit-breaker.js', () => ({ enforceStartupBackoff: vi.fn(), resetCircuitBreaker: vi.fn() }));
 vi.mock('./upgrade-state.js', () => ({ enforceUpgradeTripwire: vi.fn() }));
 vi.mock('./db/connection.js', () => ({ initDb: async () => ({ dialect: 'sqlite' }), closeDb: vi.fn() }));

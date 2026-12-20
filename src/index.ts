@@ -26,6 +26,10 @@ import { startGatewayAvailabilityMonitor } from './gateway-availability.js';
 import { getGatewayProvider } from './gateway-providers/index.js';
 import { routeInbound } from './router.js';
 import { log } from './log.js';
+import { startAtlasLive } from './atlas-live.js';
+import { startAutoCompact } from './atlas-compact.js';
+import { startDashboardChat, stopDashboardChat } from './atlas-dashboard-chat.js';
+import { startLimitResume, stopLimitResume } from './atlas-limit-resume.js';
 import { enforceUpgradeTripwire } from './upgrade-state.js';
 
 // Response registry lives in response-registry.ts to break the
@@ -185,6 +189,12 @@ async function main(): Promise<void> {
   startHostSweep();
   log.info('Host sweep started');
 
+  // Atlas layer: live dashboard state, owner chat socket, auto-compact, resume after the plan limit.
+  startAtlasLive();
+  startAutoCompact();
+  await startDashboardChat().catch((err) => log.error('Dashboard chat socket failed to start', { err }));
+  startLimitResume();
+
   // 9. Start the `ncl` CLI socket server (data/ncl.sock).
   await startCliServer();
 
@@ -208,6 +218,8 @@ async function shutdown(signal: string): Promise<void> {
   stopDeliveryPolls();
   stopHostSweep();
   await stopCliServer();
+  stopLimitResume();
+  await stopDashboardChat();
   try {
     await teardownChannelAdapters();
   } finally {

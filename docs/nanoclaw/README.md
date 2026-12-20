@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/nanoclaw-logo.png" alt="NanoClaw" width="400">
+  <img src="../../assets/nanoclaw-logo.png" alt="NanoClaw" width="400">
 </p>
 
 <p align="center">
@@ -13,14 +13,14 @@
   <a href="README_ja.md">日本語</a>&nbsp; • &nbsp;
   <a href="README_ko.md">한국어</a>&nbsp; • &nbsp;
   <a href="https://discord.gg/VDdww8qS42"><img src="https://img.shields.io/discord/1470188214710046894?label=Discord&logo=discord&v=2" alt="Discord" valign="middle"></a>&nbsp; • &nbsp;
-  <a href="repo-tokens"><img src="repo-tokens/badge.svg" alt="repo tokens" valign="middle"></a>
+  <a href="../../repo-tokens"><img src="../../repo-tokens/badge.svg" alt="repo tokens" valign="middle"></a>
 </p>
 
 ---
 
 <div align="center">
 
-### <img src="https://img.shields.io/badge/NEW!-2EB67D?style=for-the-badge" alt="NEW!" valign="middle"> Agents in Slack: one app per agent <img src="assets/slack-icon.svg" alt="" width="22" valign="middle">
+### <img src="https://img.shields.io/badge/NEW!-2EB67D?style=for-the-badge" alt="NEW!" valign="middle"> Agents in Slack: one app per agent <img src="../../assets/slack-icon.svg" alt="" width="22" valign="middle">
 
 With a free NanoClaw account, setup provisions each agent its own Slack app: manifest, avatar, and workspace install, no tokens to paste.
 Spawn teammates from chat: every one gets its own bot identity, container, and memory, with shared rooms and canvases.
@@ -85,7 +85,7 @@ Run the script directly, not from inside a coding agent session — the determin
 
 **What it doesn't:** switch services without asking. If your v1 service is running, it asks whether to *"switch to v2"* and lets you revert. Once you keep v2, or if v1 wasn't running, it stops the v1 service and keeps its unit file or plist for rollback. On Linux it is also disabled; on macOS the plist can load it again at the next login. Your v1 files are only read.
 
-See [docs/v1-to-v2-changes.md](docs/v1-to-v2-changes.md) for what's different and [docs/migration-dev.md](docs/migration-dev.md) for development notes.
+See [docs/v1-to-v2-changes.md](../v1-to-v2-changes.md) for what's different and [docs/migration-dev.md](../migration-dev.md) for development notes.
 
 </details>
 
@@ -108,19 +108,19 @@ See [docs/v1-to-v2-changes.md](docs/v1-to-v2-changes.md) for what's different an
 ## What It Supports
 
 - **Multi-channel messaging** — WhatsApp, WhatsApp Cloud API, Telegram, Discord, Slack, Microsoft Teams, Mattermost, Signal, iMessage, Matrix, Google Chat, Webex, Linear, GitHub, WeChat, Delta Chat, Dial (SMS and voice calls), Emacs, and email via Resend. Installed on demand with `/add-<channel>` skills. Run one or many at the same time.
-- **Flexible isolation** — connect each channel to its own agent for full privacy, share one agent across many channels for unified memory with separate conversations, or fold multiple channels into a single shared session so one conversation spans many surfaces. Pick per channel via `/manage-channels`. See [docs/isolation-model.md](docs/isolation-model.md).
+- **Flexible isolation** — connect each channel to its own agent for full privacy, share one agent across many channels for unified memory with separate conversations, or fold multiple channels into a single shared session so one conversation spans many surfaces. Pick per channel via `/manage-channels`. See [docs/isolation-model.md](../isolation-model.md).
 - **Per-agent workspace** — each agent group has its own instructions file (`CLAUDE.md`, or `AGENTS.md` for Codex and Cursor), its own memory, its own containers (one per session), and only the mounts you allow. Nothing crosses the boundary unless you wire it to.
-- **Scheduled tasks**: one-off or recurring jobs executed by the agent, with optional [script gates](docs/scheduled-tasks.md) that avoid waking it when there is no work
+- **Scheduled tasks**: one-off or recurring jobs executed by the agent, with optional [script gates](../scheduled-tasks.md) that avoid waking it when there is no work
 - **Web access** — search and fetch content from the web
 - **Container isolation** — agents are sandboxed in Docker containers (macOS/Linux/WSL2)
 - **Credential security** — agents never hold the raw API keys kept in the gateway. Outbound requests that use the configured proxy route through a credential gateway that injects credentials at request time and can enforce per-agent policies; rate limits and other policy features depend on the gateway. Which gateway is yours to pick: setup installs [OneCLI's Agent Vault](https://github.com/onecli/onecli) by default, or Iron Proxy from its Advanced screen, behind a provider seam.
-- **Agent templates**: stamp a ready-to-run agent (instructions + MCP tools + skills, no secrets) from a reusable bundle via `ncl groups create --template <ref>`. Templates load from the local `templates/` folder; populate it by hand, or let setup or an agent creating another agent fetch one from the [public library](https://github.com/nanocoai/nanoclaw-templates). See [docs/templates.md](docs/templates.md).
+- **Agent templates**: stamp a ready-to-run agent (instructions + MCP tools + skills, no secrets) from a reusable bundle via `ncl groups create --template <ref>`. Templates load from the local `templates/` folder; populate it by hand, or let setup or an agent creating another agent fetch one from the [public library](https://github.com/nanocoai/nanoclaw-templates). See [docs/templates.md](../templates.md).
 
 ## Accounts and what leaves your machine
 
 NanoClaw works without a user account. Without one, and unless you open the portal (below), the only thing it reports is setup and uninstall diagnostics: which steps ran, how long they took, whether they passed, the error message when one fails (it can include a name you typed, such as the agent's), the choices you make (runtime, channel, image source) and your setup environment (OS, WSL, Node version, whether setup runs as root, and RAM when it is low), sent to PostHog under a random per-install id. `NANOCLAW_NO_DIAGNOSTICS=1` turns those off. With or without an account, NanoClaw never sends your messages, files or API keys to us; the only part of an agent's instructions we can see is the Slack avatar excerpt listed below. Your messages do go to your model provider and to the chat apps you connect.
 
-The account is free, and setup's default path uses it: setup asks *Enable Echo’s hardened agent image? Open the perks dashboard in your browser?* with yes as the default, and yes opens the perks dashboard, where you sign in and can enable a [prebuilt agent image](docs/hardened-image.md) (Claude runtime only). Answer no to skip the account and build the image locally; the build contacts no NanoClaw service, though it downloads the base image and packages. If you decline the sign-in, setup also builds locally. The same account unlocks the [perks](#perks) below.
+The account is free, and setup's default path uses it: setup asks *Enable Echo’s hardened agent image? Open the perks dashboard in your browser?* with yes as the default, and yes opens the perks dashboard, where you sign in and can enable a [prebuilt agent image](../hardened-image.md) (Claude runtime only). Answer no to skip the account and build the image locally; the build contacts no NanoClaw service, though it downloads the base image and packages. If you decline the sign-in, setup also builds locally. The same account unlocks the [perks](#perks) below.
 
 What we see once you use the portal or the account:
 
@@ -154,7 +154,7 @@ the running agent; it sends nothing about your agents, messages or files.
 
 Revisit a step with `pnpm exec tsx setup/portal.ts --stage echo` or `--stage slack`. To sign a
 machine out, forget it under **Devices** in the portal: its token stops working and the host
-disconnects. Files, recovery commands and troubleshooting: [docs/community-portal.md](docs/community-portal.md).
+disconnects. Files, recovery commands and troubleshooting: [docs/community-portal.md](../community-portal.md).
 
 ## Usage
 
@@ -217,7 +217,7 @@ A single Node host orchestrates per-session agent containers. When a message arr
 
 Two SQLite files per session, each with exactly one writer — no cross-mount contention, no IPC, no stdin piping. Channels and alternative providers self-register at startup; trunk ships the registry and the Chat SDK bridge, while the adapters themselves are skill-installed per fork.
 
-For the full architecture writeup see [docs/architecture.md](docs/architecture.md); for the three-level isolation model see [docs/isolation-model.md](docs/isolation-model.md).
+For the full architecture writeup see [docs/architecture.md](../architecture.md); for the three-level isolation model see [docs/isolation-model.md](../isolation-model.md).
 
 Key files:
 - `src/index.ts` — entry point: DB init, channel adapters, delivery polls, sweep
@@ -276,13 +276,13 @@ If a wizard step fails, `nanoclaw.sh` can hand off to Claude Code (or to Codex o
 bash nanoclaw.sh --uninstall
 ```
 
-Every install is tagged with a per-checkout id, so the uninstaller removes only what belongs to that copy: the background service, containers and image, app data and logs, your agents' files, and the volumes and networks of this copy's gateway containers. Shared things (a OneCLI gateway and its credentials, other NanoClaw copies on the machine) are left alone. Iron Proxy runs per copy, so removing app data also deletes its stored credentials; see its [REMOVE.md](.claude/skills/add-iron-proxy/REMOVE.md) to keep them. It shows exactly what it found and asks for confirmation per group; nothing is deleted until you say yes. Use `--dry-run` to preview without changing anything, or `--yes` to skip the prompts. Your `.env` is backed up inside the checkout folder (the uninstaller prints the backup's path), so copy it out before you delete the folder to finish.
+Every install is tagged with a per-checkout id, so the uninstaller removes only what belongs to that copy: the background service, containers and image, app data and logs, your agents' files, and the volumes and networks of this copy's gateway containers. Shared things (a OneCLI gateway and its credentials, other NanoClaw copies on the machine) are left alone. Iron Proxy runs per copy, so removing app data also deletes its stored credentials; see its [REMOVE.md](../../.claude/skills/add-iron-proxy/REMOVE.md) to keep them. It shows exactly what it found and asks for confirmation per group; nothing is deleted until you say yes. Use `--dry-run` to preview without changing anything, or `--yes` to skip the prompts. Your `.env` is backed up inside the checkout folder (the uninstaller prints the backup's path), so copy it out before you delete the folder to finish.
 
 **What changes will be accepted into the codebase?**
 
 Only bug fixes, security fixes, simplifications and code reductions will be accepted to the base configuration. That's all.
 
-Everything else (new capabilities, OS compatibility, hardware support, enhancements) should be contributed as skills: channel code on the `channels` registry branch, everything else (agent providers included) as a self-contained skill. See [docs/customizing.md](docs/customizing.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
+Everything else (new capabilities, OS compatibility, hardware support, enhancements) should be contributed as skills: channel code on the `channels` registry branch, everything else (agent providers included) as a self-contained skill. See [docs/customizing.md](../customizing.md) and [CONTRIBUTING.md](../../CONTRIBUTING.md).
 
 This keeps the base system minimal and lets every user customize their installation without inheriting features they don't want.
 
@@ -292,7 +292,7 @@ Questions? Ideas? [Join the Discord](https://discord.gg/VDdww8qS42).
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) for breaking changes, or the [full release history](https://docs.nanoclaw.dev/changelog) on the documentation site.
+See [CHANGELOG.md](../../CHANGELOG.md) for breaking changes, or the [full release history](https://docs.nanoclaw.dev/changelog) on the documentation site.
 
 ## License
 
