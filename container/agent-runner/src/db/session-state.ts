@@ -24,6 +24,14 @@ function setValue(key: string, value: string): void {
   getAgentMailbox().operations.setState(key, value);
 }
 
+/** Atlas layer: small named values other modules keep in session state (late-answers.ts). */
+export function getStateValue(key: string): string | undefined {
+  return getValue(key);
+}
+export function setStateValue(key: string, value: string): void {
+  setValue(key, value);
+}
+
 function deleteValue(key: string): void {
   getAgentMailbox().operations.deleteState(key);
 }

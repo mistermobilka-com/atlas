@@ -29,6 +29,7 @@
  *        → kill + reset this message + tries++. Semantics: "container
  *        claimed a message and went quiet past tolerance since the claim."
  */
+import { isAtlasPaused } from './atlas-pause.js';
 import fs from 'fs';
 
 import { getSessionClaim } from './db/coordination.js';
@@ -158,7 +159,7 @@ async function reconcileActiveSession(session: Session): Promise<void> {
     const exists = await withExistingMailboxSession(agentGroup.id, session.id, async (mailbox) => {
       mailbox.applyProcessingAcks(mailbox.getTerminalProcessingAcks());
       dueCount = mailbox.countDueMessages();
-      shouldWake = dueCount > 0 && !isContainerRunning(session.id);
+      shouldWake = dueCount > 0 && !isContainerRunning(session.id) && !isAtlasPaused(session.id);
       if (!shouldWake) {
         await maintainSessionMailbox(mailbox, session, agentGroup.id);
       }

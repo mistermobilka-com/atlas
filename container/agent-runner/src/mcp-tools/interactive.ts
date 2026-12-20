@@ -10,7 +10,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { findQuestionResponse, markCompleted } from '../db/messages-in.js';
 import { getDeliveryStatus, writeMessageOut } from '../db/messages-out.js';
 import { getSessionRouting, resolveDestinationThread } from '../db/session-routing.js';
-import { getCurrentReplyRoute } from '../db/session-state.js';
+import { getCurrentReplyRoute, setStateValue } from '../db/session-state.js';
+import { awaitingQuestions, QUESTION_TITLE_KEY } from '../late-answers.js';
 import { cardProblems } from './card-parts.js';
 import { registerTools } from './server.js';
 import type { McpToolDefinition } from './types.js';
@@ -238,42 +239,53 @@ export const askUserQuestion: McpToolDefinition = {
 
     log(`ask_user_question: ${questionId} → "${question}" [${options.join(', ')}]`);
 
-    // Poll for response in inbound.db (host writes the response there)
-    const deadline = Date.now() + timeout;
-    while (Date.now() < deadline) {
-      if (context?.signal.aborted) return err('Question cancelled');
-      // Read the delivery outcome before the answer, so an answer that lands
-      // between the two reads still wins.
-      const deliveryFailed = getDeliveryStatus(questionId) === 'failed';
-      const response = findQuestionResponse(questionId);
-
-      if (response) {
-        const parsed = JSON.parse(response.content);
-        // Mark the response as completed via processing_ack (outbound.db)
-        markCompleted([response.id]);
-
-        log(`ask_user_question response: ${questionId} → ${parsed.selectedOption}`);
-        return ok(parsed.selectedOption);
-      }
-
-      // The host gave up delivering the card: stop waiting for an answer.
-      if (deliveryFailed) {
-        log(`ask_user_question undeliverable: ${questionId}`);
-        return err(
-          'The question card could not be delivered, so no answer will be collected. Shorten the title, question or option labels, or ask in a plain message.',
-        );
-      }
-
-      try {
-        await sleep(1000, undefined, { signal: context?.signal });
-      } catch (error) {
-        if (context?.signal.aborted) return err('Question cancelled');
-        throw error;
-      }
+    // Atlas layer: remember the title (late answers name it) and that we wait for this answer.
+    try {
+      setStateValue(QUESTION_TITLE_KEY(questionId), String(title ?? '').slice(0, 200));
+    } catch {
+      /* best effort */
     }
+    awaitingQuestions.add(questionId);
+    try {
+      // Poll for response in inbound.db (host writes the response there)
+      const deadline = Date.now() + timeout;
+      while (Date.now() < deadline) {
+        if (context?.signal.aborted) return err('Question cancelled');
+        // Read the delivery outcome before the answer, so an answer that lands
+        // between the two reads still wins.
+        const deliveryFailed = getDeliveryStatus(questionId) === 'failed';
+        const response = findQuestionResponse(questionId);
 
-    log(`ask_user_question timeout: ${questionId}`);
-    return err(`Question timed out after ${timeout / 1000}s`);
+        if (response) {
+          const parsed = JSON.parse(response.content);
+          // Mark the response as completed via processing_ack (outbound.db)
+          markCompleted([response.id]);
+
+          log(`ask_user_question response: ${questionId} → ${parsed.selectedOption}`);
+          return ok(parsed.selectedOption);
+        }
+
+        // The host gave up delivering the card: stop waiting for an answer.
+        if (deliveryFailed) {
+          log(`ask_user_question undeliverable: ${questionId}`);
+          return err(
+            'The question card could not be delivered, so no answer will be collected. Shorten the title, question or option labels, or ask in a plain message.',
+          );
+        }
+
+        try {
+          await sleep(1000, undefined, { signal: context?.signal });
+        } catch (error) {
+          if (context?.signal.aborted) return err('Question cancelled');
+          throw error;
+        }
+      }
+
+      log(`ask_user_question timeout: ${questionId}`);
+      return err(`Question timed out after ${timeout / 1000}s`);
+    } finally {
+      awaitingQuestions.delete(questionId);
+    }
   },
 };
 

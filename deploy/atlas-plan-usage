@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Exact plan limits for the dashboard, from a Claude login of the owner's subscription on this host.
+
+  atlas-plan-usage           ask once and write data/plan-usage.json (atlas-plan-usage.timer, every 5 minutes)
+  atlas-plan-usage --print   ask and print, write nothing
+
+Agents that run on a setup-token cannot read the plan's usage. The owner signs in once, as the user that runs
+NanoClaw: `sudo -u <user> -i claude`, then `/login` with the subscription. That login lives in ~<user>/.claude and
+is used only here, read-only, for usage figures; no message goes to a model. The query runs in the agent image (it
+has the Agent SDK) as that user's uid, with that folder mounted. ~/.claude.json goes in as a throwaway copy: Claude
+Code rewrites it on every start, and over a single-file bind mount it cannot replace the file, so a shorter rewrite
+would leave the old tail behind and break the JSON. Without the login the script does nothing.
+
+When the login stops working, ATLAS_ALERT_CMD (a command that takes the text as its arguments, e.g. a script that
+messages the owner) is run at most once a day; without it the text goes to stderr (the journal under systemd).
+
+The repo is found from this script's real location (deploy/ inside the repo; a symlink in PATH works), or from
+ATLAS_REPO. The login and file owner is ATLAS_USER (default: the owner of the repo dir). The image is
+CONTAINER_IMAGE, else the install's default `nanoclaw-agent-v2-<slug>:latest`. Run as root, or as a user that may
+use docker.
+"""
+import datetime, fcntl, hashlib, json, os, pwd, re, shlex, shutil, subprocess, sys, tempfile, time
+
+
+def find_repo():
+    env = os.environ.get('ATLAS_REPO')
+    if env:
+        return os.path.abspath(env)
+    here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    if os.path.exists(os.path.join(here, 'package.json')) and os.path.isdir(os.path.join(here, 'src')):
+        return here
+    raise SystemExit('atlas-plan-usage: set ATLAS_REPO to the NanoClaw repo (the script is not inside it)')
+
+
+REPO = find_repo()
+USER = pwd.getpwnam(os.environ['ATLAS_USER']) if os.environ.get('ATLAS_USER') else pwd.getpwuid(os.stat(REPO).st_uid)
+CLAUDE_DIR = os.path.join(USER.pw_dir, '.claude')
+CLAUDE_JSON = os.path.join(USER.pw_dir, '.claude.json')
+CREDENTIALS = os.path.join(CLAUDE_DIR, '.credentials.json')
+SCRIPT = os.path.join(REPO, 'deploy', 'plan-usage', 'usage.mjs')
+OUT = os.path.join(REPO, 'data', 'plan-usage.json')
+ALERT_STATE = os.path.join(REPO, 'data', '.plan-usage-alert')
+LOGIN_HINT = f'sudo -u {USER.pw_name} -i claude, then /login'
+
+
+def image():
+    """Same as src/install-slug.ts: NANOCLAW_INSTALL_ID, else the first 8 hex of sha1(repo path)."""
+    if os.environ.get('CONTAINER_IMAGE'):
+        return os.environ['CONTAINER_IMAGE']
+    slug = os.environ.get('NANOCLAW_INSTALL_ID') or hashlib.sha1(REPO.encode()).hexdigest()[:8]
+    return f'nanoclaw-agent-v2-{slug}:latest'
+
+
+def chown_to_user(path):
+    if os.geteuid() == 0:
+        os.chown(path, USER.pw_uid, USER.pw_gid)
+
+
+def ask():
+    mounts = ['-v', f'{CLAUDE_DIR}:/home/node/.claude', '-v', f'{SCRIPT}:/app/plan-usage.mjs:ro']
+    scratch = tempfile.mkdtemp(prefix='atlas-plan-usage-')
+    try:
+        if os.path.exists(CLAUDE_JSON):
+            copy = os.path.join(scratch, '.claude.json')
+            shutil.copyfile(CLAUDE_JSON, copy)
+            os.chmod(copy, 0o600)
+            chown_to_user(copy)
+            mounts += ['-v', f'{copy}:/home/node/.claude.json']
+        done = subprocess.run(['docker', 'run', '--rm', '--user', f'{USER.pw_uid}:{USER.pw_gid}', '-e', 'HOME=/home/node',
+                               '--entrypoint', 'node', '-w', '/app', *mounts, image(), '/app/plan-usage.mjs'],
+                              capture_output=True, text=True, timeout=120)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    lines = [l for l in done.stdout.splitlines() if l.startswith('{')]
+    if not lines:
+        return {'error': (done.stderr.strip() or 'no answer')[-300:]}
+    return json.loads(lines[-1])
+
+
+LOGIN_ERROR = re.compile(r'401|unauthori[sz]ed|authenticat|oauth|invalid_grant|log ?in|expired', re.I)
+
+
+def failure_text(answer):
+    """The owner's message: a sign-in problem asks to sign in again, anything else names the error."""
+    error = answer.get('error')
+    if not error or LOGIN_ERROR.search(error):
+        return ('Plan limit percentages are unavailable: the Claude sign-in on the server does not work. '
+                f'Sign in again: {LOGIN_HINT}.')
+    short = ' '.join(error.split())[:200]
+    return f'Plan limit percentages are unavailable: the measurement failed ({short}). No need to touch the sign-in.'
+
+
+def windows(rate_limits):
+    """Same reading as the agents' recordPlanUsage: percent 0-100 becomes 0-1, ISO reset becomes epoch ms."""
+    out = {}
+    if not isinstance(rate_limits, dict):
+        return out
+    entries = [(k, v) for k, v in rate_limits.items() if k not in ('model_scoped', 'extra_usage')]
+    for item in rate_limits.get('model_scoped') or []:
+        if isinstance(item, dict) and isinstance(item.get('display_name'), str):
+            entries.append((f'model:{item["display_name"]}', item))
+    for name, w in entries:
+        if not isinstance(w, dict) or not isinstance(w.get('utilization'), (int, float)):
+            continue
+        reset = None
+        if isinstance(w.get('resets_at'), str):
+            try:
+                reset = int(datetime.datetime.fromisoformat(w['resets_at'].replace('Z', '+00:00')).timestamp() * 1000)
+            except ValueError:
+                pass
+        out[name] = {'utilization': w['utilization'] / 100, 'resetsAt': reset}
+    return out
+
+
+def alert_once(text):
+    try:
+        if time.time() - os.path.getmtime(ALERT_STATE) < 24 * 3600:
+            return
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(ALERT_STATE), exist_ok=True)
+    with open(ALERT_STATE, 'w') as f:
+        f.write(str(int(time.time())))
+    command = os.environ.get('ATLAS_ALERT_CMD')
+    if command:
+        subprocess.run([*shlex.split(command), text], check=False)
+    else:
+        print(f'atlas-plan-usage: {text}', file=sys.stderr)
+
+
+def lock_file():
+    for folder in ('/run/lock', tempfile.gettempdir()):
+        try:
+            return open(os.path.join(folder, 'atlas-plan-usage.lock'), 'w')
+        except OSError:
+            continue
+    raise SystemExit('atlas-plan-usage: no place for the lock file')
+
+
+def main():
+    printing = '--print' in sys.argv
+    if not os.path.exists(CREDENTIALS):
+        if printing:
+            print(f'no login yet: {LOGIN_HINT}')
+        return
+    # One run at a time: two runs refreshing the same sign-in at once can invalidate it (refresh-token rotation).
+    lock = lock_file()
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if printing:
+            print('another run is in progress; try again in a minute')
+        return
+    answer = ask()
+    if printing:
+        print(json.dumps(answer, ensure_ascii=False, indent=1))
+        return
+    if not answer.get('error') and not answer.get('available') and not answer.get('subscription'):
+        answer = dict(answer, error='the Claude sign-in was rejected (logged out)')
+    if answer.get('error') or not answer.get('available'):
+        alert_once(failure_text(answer))
+        return
+    try:
+        os.remove(ALERT_STATE)
+    except OSError:
+        pass
+    now = int(time.time() * 1000)
+    body = {'checkedAt': now, 'subscription': answer.get('subscription'), 'windows': windows(answer.get('rate_limits'))}
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    with open(OUT + '.new', 'w') as f:
+        json.dump(body, f)
+    chown_to_user(OUT + '.new')
+    os.replace(OUT + '.new', OUT)
+
+
+if __name__ == '__main__':
+    main()

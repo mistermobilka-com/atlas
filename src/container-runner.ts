@@ -7,6 +7,7 @@
  * here is composition and lifecycle policy: which mounts, which env, restart
  * ordering, exit bookkeeping.
  */
+import { isAtlasPaused } from './atlas-pause.js';
 import { execFile } from 'child_process';
 import fs from 'fs';
 import os from 'os';
@@ -388,6 +389,11 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
  * next tick.
  */
 export function wakeContainer(session: Session): Promise<boolean> {
+  // Atlas layer: Atlas paused (atlas-pause.ts) — no container starts; messages stay pending.
+  if (isAtlasPaused(session.id) && !activeContainers.has(session.id)) {
+    log.debug('Atlas paused — not waking', { sessionId: session.id });
+    return Promise.resolve(false);
+  }
   // The sweep is re-fencing this session's survivor (checked first: it may be
   // registered and mid-stop). Once it settles cleanly, wake again from a fresh
   // read, so a container it stopped or found gone is replaced now, not a tick

@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Pause or resume all of Atlas, as if the subscription limit had run out.
+
+  atlas-pause on [reason]             no agent container starts; running ones are stopped
+  atlas-pause off                     agents start again; waiting messages and due tasks are handled then
+  atlas-pause allow <session-id>...   while paused, let these sessions wake (e.g. to compact them)
+  atlas-pause allow --clear
+  atlas-pause status
+
+While paused (data/atlas-paused.json exists) the host refuses every container wake
+(src/atlas-pause.ts). Messages, agent hand-overs and due tasks stay pending in their sessions;
+a turn cut by the stop is handed back as pending. Channels and their commands keep working.
+
+The repo is found from this script's real location (deploy/ inside the repo; a symlink in PATH
+works), or from ATLAS_REPO. Commands run as ATLAS_USER (default: the owner of the repo dir);
+run the script as root or as that user.
+"""
+import datetime, hashlib, json, os, pwd, subprocess, sys
+
+
+def find_repo():
+    env = os.environ.get('ATLAS_REPO')
+    if env:
+        return os.path.abspath(env)
+    here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    if os.path.exists(os.path.join(here, 'package.json')) and os.path.isdir(os.path.join(here, 'src')):
+        return here
+    raise SystemExit('atlas-pause: set ATLAS_REPO to the NanoClaw repo (the script is not inside it)')
+
+
+REPO = find_repo()
+FLAG = os.path.join(REPO, 'data', 'atlas-paused.json')
+USER = pwd.getpwnam(os.environ['ATLAS_USER']) if os.environ.get('ATLAS_USER') else pwd.getpwuid(os.stat(REPO).st_uid)
+ENV = {'HOME': USER.pw_dir, 'XDG_RUNTIME_DIR': f'/run/user/{USER.pw_uid}', 'NANOCLAW_NO_DIAGNOSTICS': '1',
+       'PATH': f'{USER.pw_dir}/.local/bin:{USER.pw_dir}/bin:/usr/local/bin:/usr/bin:/bin'}
+
+
+def install_slug():
+    """Same as src/install-slug.ts: NANOCLAW_INSTALL_ID, else the first 8 hex of sha1(repo path)."""
+    return os.environ.get('NANOCLAW_INSTALL_ID') or hashlib.sha1(REPO.encode()).hexdigest()[:8]
+
+
+def as_user(*cmd):
+    prefix = ['runuser', '-u', USER.pw_name, '--'] if os.geteuid() == 0 and USER.pw_uid != 0 else []
+    return subprocess.run([*prefix, 'env', *[f'{k}={v}' for k, v in ENV.items()], *cmd],
+                          cwd=REPO, capture_output=True, text=True)
+
+
+def ncl(*args):
+    done = as_user(os.path.join(REPO, 'bin', 'ncl'), *args, '--json')
+    try:
+        frame = json.loads(done.stdout or '{}')
+    except ValueError:
+        frame = {}
+    if not frame.get('ok'):
+        raise SystemExit(f'ncl {" ".join(args)}: {done.stdout.strip() or done.stderr.strip()}')
+    return frame.get('data')
+
+
+def running_groups():
+    """Agent groups with a running agent container of this install (by the labels the host sets)."""
+    out = subprocess.run(['docker', 'ps', '--filter', f'label=nanoclaw-install={install_slug()}',
+                          '--filter', 'label=nanoclaw-role=agent', '--format', '{{.Label "nanoclaw-group"}}'],
+                         capture_output=True, text=True).stdout.split()
+    return {g for g in out if g}
+
+
+def write_flag(state):
+    os.makedirs(os.path.dirname(FLAG), exist_ok=True)
+    with open(FLAG + '.new', 'w') as f:
+        json.dump(state, f)
+    if os.geteuid() == 0:
+        os.chown(FLAG + '.new', USER.pw_uid, USER.pw_gid)
+    os.replace(FLAG + '.new', FLAG)
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else 'status'
+    if cmd == 'on':
+        state = {'since': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
+                 'reason': ' '.join(sys.argv[2:]) or 'paused by the owner'}
+        write_flag(state)
+        stopped = 0
+        for gid in sorted(running_groups()):
+            ncl('groups', 'restart', '--id', gid)
+            stopped += 1
+        print(f'Atlas paused ({state["reason"]}); {stopped} running agent(s) stopped')
+    elif cmd == 'off':
+        if os.path.exists(FLAG):
+            os.remove(FLAG)
+        print('Atlas resumed: waiting messages and due tasks start within a minute')
+    elif cmd == 'allow':
+        if not os.path.exists(FLAG):
+            raise SystemExit('Atlas is not paused')
+        with open(FLAG) as f:
+            state = json.load(f)
+        ids = sys.argv[2:]
+        if not ids:
+            raise SystemExit('atlas-pause allow <session-id>... | --clear')
+        state['allow'] = [] if ids == ['--clear'] else sorted(set(state.get('allow', [])) | set(ids))
+        write_flag(state)
+        print('allowed while paused:', ', '.join(state['allow']) or 'none')
+    elif cmd == 'status':
+        if os.path.exists(FLAG):
+            with open(FLAG) as f:
+                print('paused:', f.read().strip())
+        else:
+            print('running')
+    else:
+        raise SystemExit(__doc__)
+
+
+if __name__ == '__main__':
+    main()

@@ -18,6 +18,7 @@ import {
 // Transcript archiving and rotation are this provider's own concern: both
 // read the SDK's on-disk .jsonl, which no other provider has.
 import { archiveClaudeTranscript, rotateClaudeContinuation } from './claude-history.js';
+import { recordRateLimit, refreshPlanUsage } from '../rate-limit-state.js';
 import { registerProvider } from './provider-registry.js';
 import type { AgentProvider, AgentQuery, ProviderEvent, ProviderOptions, QueryInput } from './types.js';
 
@@ -361,6 +362,8 @@ export class ClaudeProvider implements AgentProvider {
             if (text) yield { type: 'text', text };
           }
         } else if (message.type === 'result') {
+          // Atlas layer: the plan's /usage figures, for the dashboard and limit holds. Not awaited.
+          void refreshPlanUsage(sdkResult);
           // `result` text exists only on subtype:"success"; error subtypes
           // (e.g. a non-retryable 403 billing_error) carry their message in
           // `errors[]` instead. Keep that actionable notice separate from
@@ -396,6 +399,8 @@ export class ClaudeProvider implements AgentProvider {
           //   'out_of_credits'  → genuinely out of credits (billing)
           //   otherwise         → a transient window limit that resets.
           const info = (message as { rate_limit_info?: SdkRateLimitInfo }).rate_limit_info;
+          // Atlas layer: kept for the dashboard and limit holds (rate-limit-state.ts).
+          recordRateLimit(info);
           const blocked = classifyRateLimitEvent(info);
           if (!blocked) {
             // Informational ('allowed' / 'allowed_warning') — never kill the turn.

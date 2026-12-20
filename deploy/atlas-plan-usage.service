@@ -1,0 +1,11 @@
+[Unit]
+Description=Atlas: exact plan limits for the dashboard (data/plan-usage.json)
+After=docker.service
+
+[Service]
+Type=oneshot
+# Set these when the script is installed as a copy outside the repo (a symlink finds the repo by itself).
+#Environment=ATLAS_REPO=/path/to/nanoclaw
+#Environment=ATLAS_USER=nanoclaw
+#Environment=ATLAS_ALERT_CMD=/usr/local/bin/notify-owner
+ExecStart=/usr/local/sbin/atlas-plan-usage

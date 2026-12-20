@@ -444,6 +444,30 @@ describe('groups config (host-only)', () => {
     expect(JSON.parse((await getContainerConfig(GID))!.additional_mounts)).toEqual([]);
   });
 
+  // Atlas layer: --rw asks for a writable mount; --ro wins when both are given.
+  it('add-mount stores a writable mount only when --rw is given', async () => {
+    const GID = 'ag-mount-rw';
+    await createAgentGroup({ id: GID, name: 'w', folder: 'w', agent_provider: null, created_at: now() });
+    await ensureContainerConfig(GID);
+    const add = (container: string, flags: Record<string, boolean>) =>
+      dispatch(
+        {
+          id: `r-${container}`,
+          command: 'groups-config-add-mount',
+          args: { id: GID, host: `/srv/${container}`, container, ...flags },
+        },
+        { caller: 'host' },
+      );
+    await add('plain', {});
+    await add('writable', { rw: true });
+    await add('both', { rw: true, ro: true });
+    expect(JSON.parse((await getContainerConfig(GID))!.additional_mounts)).toEqual([
+      { hostPath: '/srv/plain', containerPath: 'plain' },
+      { hostPath: '/srv/writable', containerPath: 'writable', readonly: false },
+      { hostPath: '/srv/both', containerPath: 'both', readonly: true },
+    ]);
+  });
+
   // Stored, these would make the driver refuse every start of the group. A copy
   // is fine advice for install content, never for keys and certificates.
   it.each([

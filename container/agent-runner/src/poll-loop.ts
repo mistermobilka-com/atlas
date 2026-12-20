@@ -14,6 +14,7 @@ import { getAgentMailbox } from './mailbox/index.js';
 import {
   clearContinuation,
   clearCurrentReplyRoute,
+  getStateValue,
   migrateLegacyContinuation,
   setContinuation,
   setCurrentReplyRoute,
@@ -31,6 +32,8 @@ import {
   type RoutingContext,
 } from './formatter.js';
 import { stripHarnessTagArtifacts } from './harness-tag-strip.js';
+import { writeLimitHold } from './limit-hold.js';
+import { awaitingQuestions, lateAnswers } from './late-answers.js';
 import { isUploadTraceCommand, uploadTrace } from './upload-trace.js';
 import type { AgentProvider, AgentQuery, ProviderEvent, ProviderExchange } from './providers/types.js';
 import type { ProviderRuntimeContract } from './provider-contracts/registry.js';
@@ -127,7 +130,12 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
   while (true) {
     if (config.signal?.aborted) return;
     // Skip system messages — they're responses for MCP tools (e.g., ask_user_question)
-    const messages = getPendingMessages(isFirstPoll).filter((m) => m.kind !== 'system');
+    // Atlas layer: a question answer nobody waits for any more reaches the agent as a message.
+    const pendingRows = getPendingMessages(isFirstPoll);
+    const messages = [
+      ...pendingRows.filter((m) => m.kind !== 'system'),
+      ...lateAnswers(pendingRows, awaitingQuestions, getStateValue),
+    ];
     isFirstPoll = false;
     pollCount++;
 
@@ -274,6 +282,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         continuation,
         midTurnCompleteDelivery,
         config.signal,
+        keep,
       );
       if (result.continuation && result.continuation !== continuation) {
         continuation = result.continuation;
@@ -371,6 +380,8 @@ export async function processQuery(
    */
   midTurnCompleteDelivery = false,
   signal?: AbortSignal,
+  /** The rows of the opening turn; held for a resume if the subscription limit stops the turn. */
+  initialRows: MessageInRow[] = [],
 ): Promise<QueryResult> {
   // adoptTurn mutates routing in place; keep the caller's batch route intact.
   routing = { ...routing };
@@ -430,6 +441,15 @@ export async function processQuery(
     unwrappedNudged: boolean;
     taskBlockNudged: boolean;
     nudgedWindow?: SeqWindow;
+    rows?: MessageInRow[];
+  };
+  // Atlas layer: the rows the answering turn handles, and the window-limit error
+  // seen during it. A turn the limit stops is held (limit-hold.ts) for the host to resume after the reset.
+  let turnRows: MessageInRow[] = initialRows;
+  let limitHit: string | null = null;
+  const holdTurns = (rows: MessageInRow[], reason: string): void => {
+    const held = writeLimitHold(rows, reason);
+    log(`Turn stopped by the subscription limit (${reason}) — ${held} message(s) held for resume, no failure notice`);
   };
   const queuedTurns: QueuedTurn[] = [];
   // On a wrap-nudge retry: the rows the nudged turn wrote. The turn boundary
@@ -441,6 +461,7 @@ export async function processQuery(
     unwrappedNudged = next.unwrappedNudged;
     taskBlockNudged = next.taskBlockNudged;
     nudgedWindow = next.nudgedWindow;
+    turnRows = next.rows ?? [];
     publishReplyRoute(routing);
     answering = true;
   };
@@ -448,7 +469,13 @@ export async function processQuery(
   // Preserve its original route, prompt and retry guards until it is answered.
   const pushRetry = (prompt: string, retryOf?: SeqWindow): void => {
     query.push(prompt);
-    queuedTurns.push({ routing: { ...routing }, unwrappedNudged, taskBlockNudged, nudgedWindow: retryOf });
+    queuedTurns.push({
+      routing: { ...routing },
+      unwrappedNudged,
+      taskBlockNudged,
+      nudgedWindow: retryOf,
+      rows: turnRows,
+    });
     archivePrompts.push(archivePrompts[0] ?? initialPrompt);
   };
 
@@ -502,8 +529,12 @@ export async function processQuery(
         // follow-up is also pending; otherwise they stay pending for a future
         // batch (mirrors the two-phase initial-batch selection in
         // db/messages-in.ts).
-        const hasFollowUpTrigger = pending.some((m) => m.kind !== 'system' && m.trigger === 1);
-        const newMessages = pending.filter((m) => m.kind !== 'system' && (m.trigger === 1 || hasFollowUpTrigger));
+        const late = lateAnswers(pending, awaitingQuestions, getStateValue);
+        const hasFollowUpTrigger = late.length > 0 || pending.some((m) => m.kind !== 'system' && m.trigger === 1);
+        const newMessages = [
+          ...pending.filter((m) => m.kind !== 'system' && (m.trigger === 1 || hasFollowUpTrigger)),
+          ...late,
+        ];
         if (newMessages.length === 0) return;
 
         // Accumulated context must not engage a warm query by itself.
@@ -544,6 +575,7 @@ export async function processQuery(
           routing: extractRouting(keep),
           unwrappedNudged: false,
           taskBlockNudged: false,
+          rows: keep,
         };
         if (answering) queuedTurns.push(next);
         else adoptTurn(next);
@@ -584,6 +616,7 @@ export async function processQuery(
     for await (const event of query.events) {
       handleEvent(event, routing);
       touchHeartbeat();
+      if (event.type === 'error' && event.classification === 'rate_limit') limitHit = event.message;
 
       if (event.type === 'init') {
         queryContinuation = event.continuation;
@@ -639,7 +672,10 @@ export async function processQuery(
           // second run summary.
           const archivedResult = [resultText, failed ? event.error : undefined].filter(Boolean).join('\n');
           if (routing.taskRun && !taskBlockNudged) await autoAppendTaskLog(archivedResult);
-          if (failed) {
+          if (failed && limitHit) {
+            // Atlas layer: a window limit holds the turn for an automatic resume instead of a notice.
+            holdTurns(turnRows, limitHit);
+          } else if (failed) {
             // A failed turn needs a visible notice even after a partial reply.
             // Only the provider's dedicated error field is channel content;
             // unwrapped model output and raw diagnostics remain private.
@@ -708,10 +744,16 @@ export async function processQuery(
         turnStartSeq = maxOutboundSeq();
         midTurnTail = '';
         nudgedWindow = undefined;
+        // A turn that still succeeded clears the limit; after a failure, the queued turns are stopped by it too.
+        if (event.isError !== true) limitHit = null;
         const next = queuedTurns.shift();
         if (next) adoptTurn(next);
         else answering = false;
       }
+    }
+    // Atlas layer: the stream ended without a result after the window limit stopped it.
+    if (limitHit && answering && !(endedForCommand || signal?.aborted)) {
+      holdTurns([...turnRows, ...queuedTurns.flatMap((turn) => turn.rows ?? [])], limitHit);
     }
   } catch (err) {
     // Freeze the queue before awaiting notices. Follow-ups have already been
@@ -732,6 +774,11 @@ export async function processQuery(
       // only one notice. The host picks an a2a reply's session by in_reply_to,
       // so agent routes also compare it.
       const failedRoutes = [...(answering ? [routing] : []), ...queuedTurns.map((turn) => turn.routing)];
+      if (limitHit) {
+        // Atlas layer: the window limit stopped the query; hold every unfinished turn, send no notice.
+        holdTurns([...(answering ? turnRows : []), ...queuedTurns.flatMap((turn) => turn.rows ?? [])], limitHit);
+        failedRoutes.length = 0;
+      }
       const noticed: RoutingContext[] = [];
       for (const target of failedRoutes) {
         if (!sendsFailureNotice(target)) continue;
