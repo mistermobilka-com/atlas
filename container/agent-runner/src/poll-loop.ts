@@ -33,6 +33,7 @@ import {
 } from './formatter.js';
 import { stripHarnessTagArtifacts } from './harness-tag-strip.js';
 import { writeLimitHold } from './limit-hold.js';
+import { FollowUpAcks } from './followup-acks.js';
 import { awaitingQuestions, lateAnswers } from './late-answers.js';
 import { isUploadTraceCommand, uploadTrace } from './upload-trace.js';
 import type { AgentProvider, AgentQuery, ProviderEvent, ProviderExchange } from './providers/types.js';
@@ -447,6 +448,12 @@ export async function processQuery(
   // seen during it. A turn the limit stops is held (limit-hold.ts) for the host to resume after the reset.
   let turnRows: MessageInRow[] = initialRows;
   let limitHit: string | null = null;
+  // Atlas layer: follow-ups pushed into the live query stay 'processing' until handled (followup-acks.ts),
+  // so a container stopped mid-turn hands them back as pending instead of losing them.
+  const followUps = new FollowUpAcks();
+  const completeFollowUps = (ids: string[]): void => {
+    if (ids.length > 0) markCompleted(ids);
+  };
   const holdTurns = (rows: MessageInRow[], reason: string): void => {
     const held = writeLimitHold(rows, reason);
     log(`Turn stopped by the subscription limit (${reason}) — ${held} message(s) held for resume, no failure notice`);
@@ -493,6 +500,7 @@ export async function processQuery(
   let mailboxFailureStreak = 0;
   const pollHandle = setInterval(() => {
     if (done || pollInFlight || endedForCommand) return;
+    completeFollowUps(followUps.settled());
     pollInFlight = true;
 
     void (async () => {
@@ -579,7 +587,7 @@ export async function processQuery(
         };
         if (answering) queuedTurns.push(next);
         else adoptTurn(next);
-        markCompleted(keptIds);
+        followUps.add(keptIds);
       } catch (err) {
         // Without this catch the rejection escapes the void IIFE and Node
         // terminates the container on unhandled-rejection. The initial-batch
@@ -616,6 +624,7 @@ export async function processQuery(
     for await (const event of query.events) {
       handleEvent(event, routing);
       touchHeartbeat();
+      followUps.event(event.type === 'result');
       if (event.type === 'error' && event.classification === 'rate_limit') limitHit = event.message;
 
       if (event.type === 'init') {
@@ -649,6 +658,7 @@ export async function processQuery(
         // (send_message) mid-turn, or the message may not need a response
         // at all — either way the turn is finished.
         markCompleted(initialBatchIds);
+        completeFollowUps(followUps.take(turnRows.map((row) => row.id)));
         const resultText = event.text ?? '';
         const failed = event.isError === true;
         if (resultText || failed) {
@@ -756,8 +766,8 @@ export async function processQuery(
       holdTurns([...turnRows, ...queuedTurns.flatMap((turn) => turn.rows ?? [])], limitHit);
     }
   } catch (err) {
-    // Freeze the queue before awaiting notices. Follow-ups have already been
-    // acknowledged, so an abandoned queued turn cannot rely on redelivery.
+    // Freeze the queue before awaiting notices. Follow-ups are acknowledged in
+    // `finally` below, so an abandoned queued turn cannot rely on redelivery.
     done = true;
     const cancelled = endedForCommand || signal?.aborted;
     const errMsg = err instanceof Error ? err.message : String(err);
@@ -808,6 +818,9 @@ export async function processQuery(
   } finally {
     done = true;
     clearInterval(pollHandle);
+    // The runner is alive, so the query really ended: every pushed follow-up was seen (answered, held for
+    // the limit, or given a failure notice above).
+    completeFollowUps(followUps.takeAll());
   }
 
   return { continuation: queryContinuation };
