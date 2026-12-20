@@ -31,6 +31,9 @@ export function getStateValue(key: string): string | undefined {
 export function setStateValue(key: string, value: string): void {
   setValue(key, value);
 }
+export function deleteStateValue(key: string): void {
+  deleteValue(key);
+}
 
 function deleteValue(key: string): void {
   getAgentMailbox().operations.deleteState(key);

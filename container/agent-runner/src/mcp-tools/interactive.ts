@@ -10,8 +10,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { findQuestionResponse, markCompleted } from '../db/messages-in.js';
 import { getDeliveryStatus, writeMessageOut } from '../db/messages-out.js';
 import { getSessionRouting, resolveDestinationThread } from '../db/session-routing.js';
-import { getCurrentReplyRoute, setStateValue } from '../db/session-state.js';
-import { awaitingQuestions, QUESTION_TITLE_KEY } from '../late-answers.js';
+import { deleteStateValue, getCurrentReplyRoute, setStateValue } from '../db/session-state.js';
+import { awaitingQuestions, QUESTION_TITLE_KEY, QUESTION_WAIT_KEY } from '../late-answers.js';
 import { cardProblems } from './card-parts.js';
 import { registerTools } from './server.js';
 import type { McpToolDefinition } from './types.js';
@@ -220,6 +220,14 @@ export const askUserQuestion: McpToolDefinition = {
 
     const questionId = generateId();
     const r = routing();
+    // Atlas layer: tell the poll loop (another process) that this answer is ours, before the
+    // card can be answered; a small margin covers the last poll after the deadline.
+    const waitUntil = Date.now() + timeout + 5000;
+    try {
+      setStateValue(QUESTION_WAIT_KEY(questionId), String(waitUntil));
+    } catch {
+      /* best effort */
+    }
 
     // Write question card to outbound.db
     await writeMessageOut({
@@ -285,6 +293,11 @@ export const askUserQuestion: McpToolDefinition = {
       return err(`Question timed out after ${timeout / 1000}s`);
     } finally {
       awaitingQuestions.delete(questionId);
+      try {
+        deleteStateValue(QUESTION_WAIT_KEY(questionId));
+      } catch {
+        /* best effort */
+      }
     }
   },
 };
