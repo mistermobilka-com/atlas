@@ -1,18 +1,21 @@
 # Security Policy
 
-## Reporting a Vulnerability
+## Reporting a vulnerability
 
-If it could be exploited on a normal, correctly configured install, do not open
-a public issue. [Report it privately](https://github.com/nanocoai/nanoclaw/security/advisories/new)
-through GitHub's private vulnerability reporting. A maintainer applies
-`kind/security` only when disclosure is safe.
+If it could be exploited on a normal, correctly configured Atlas install, do not open a public issue.
+[Report it privately](https://github.com/mistermobilka-com/atlas/security/advisories/new) through GitHub's
+private vulnerability reporting.
 
-Public defense-in-depth ideas that are **not** exploitable vulnerabilities go
-through the [Security hardening issue form](https://github.com/nanocoai/nanoclaw/issues/new?template=security-hardening.yml)
-instead.
+Ideas that harden Atlas but are **not** exploitable go through the
+[Security hardening issue form](https://github.com/mistermobilka-com/atlas/issues/new?template=security-hardening.yml).
+
+A problem in NanoClaw itself (containers, mailboxes, channels, the credential gateway) is best reported to
+[NanoClaw](https://github.com/nanocoai/nanoclaw/security/advisories/new) as well.
 
 ## Security model
 
-The threat model, trust boundaries, and container-isolation details live in
-[docs/SECURITY.md](docs/SECURITY.md); the canonical, continuously-verified
-version is at [docs.nanoclaw.dev/concepts/security](https://docs.nanoclaw.dev/concepts/security).
+- NanoClaw's threat model, trust boundaries and container isolation: [docs/SECURITY.md](docs/SECURITY.md) and
+  [docs.nanoclaw.dev/concepts/security](https://docs.nanoclaw.dev/concepts/security).
+- What Atlas adds: the dashboard listens on `127.0.0.1` by default or on a Tailscale address, and only the
+  logins in `dashboard.allowedLogins` (or the local token) may chat, pause or compact. See
+  [atlas.config.md](atlas.config.md) and [docs/ATLAS.md](docs/ATLAS.md).

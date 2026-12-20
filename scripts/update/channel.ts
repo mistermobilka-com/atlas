@@ -39,7 +39,7 @@ interface ParsedTag {
 }
 
 // Only release tags; the remote also carries pre-update-*, pre-squash/* and similar.
-// beta.N matches release.mjs (N >= 1, no leading zero); rc keeps its original looser match.
+// beta.N: N >= 1, no leading zero; rc keeps its original looser match.
 const RELEASE_TAG = /^v(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+)|-beta\.([1-9]\d*))?$/;
 
 export function parseReleaseTag(tag: string): ParsedTag | null {
@@ -57,7 +57,6 @@ function isPrereleaseTag(tag: ParsedTag): boolean {
 
 /**
  * Numeric per field, so CalVer v2026.10.0 sorts after v2.4.0; within a version beta.N < rc.N < the release.
- * scripts/release.mjs keeps a copy for its release-time order check; release.test.ts checks they agree.
  */
 export function compareReleaseTags(a: string, b: string): number {
   const x = parseReleaseTag(a);
