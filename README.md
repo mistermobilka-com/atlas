@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/brand/atlas-icon.svg" alt="Atlas icon: the letter A drawn as an agent map" width="112"></p>
+
 <h1 align="center">ATLAS</h1>
 
 <p align="center"><b>A team of AI agents you can watch think.</b></p>
