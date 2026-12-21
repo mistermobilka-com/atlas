@@ -1,16 +1,16 @@
 {
   "_note": "Default model and effort per agent class. atlas-polis and atlas-team set them on an agent that has no model yet; a model set by hand (ncl groups config update --model) is kept. The idea: stronger models where decisions are made and where the owner talks, cheaper ones for doers. Change freely.",
   "classes": {
-    "manager":      { "model": "claude-fable-5-2",  "effort": "high",   "who": "the orchestrator (Nous)" },
-    "owner-facing": { "model": "claude-opus-5-5",   "effort": "medium", "who": "the owner's personal agent" },
-    "lead-code":    { "model": "claude-opus-5-5",   "effort": "high",   "who": "Electra; the Archon of a polis with repositories" },
-    "lead":         { "model": "claude-opus-5-5",   "effort": "medium", "who": "Maia; the Archon of a polis without repositories" },
-    "builder":      { "model": "claude-opus-5-5",   "effort": "high",   "who": "Tekton, the main application builder of a polis" },
-    "specialist":   { "model": "claude-opus-5-5",   "effort": "medium", "who": "Rhetor, Phylax" },
-    "designer":     { "model": "claude-sonnet-5-5", "effort": "high",   "who": "Zographos, the designer" },
-    "doer-code":    { "model": "claude-sonnet-5-5", "effort": "high",   "who": "Daedalus; Porthmeus" },
-    "doer":         { "model": "claude-sonnet-5-5", "effort": "medium", "who": "Zetetes; any other helper" },
-    "tester":       { "model": "claude-sonnet-5-5", "effort": "medium", "who": "every Elenchos" },
-    "api-key":      { "model": "claude-sonnet-5-5", "effort": "low",    "who": "any agent that runs on an API key instead of the subscription" }
+    "manager":      { "model": "claude-opus-5-6",   "effort": "high",   "who": "the orchestrator (Nous)" },
+    "owner-facing": { "model": "claude-opus-5-6",   "effort": "medium", "who": "the owner's personal agent" },
+    "lead-code":    { "model": "claude-opus-5-6",   "effort": "high",   "who": "Electra; the Archon of a polis with repositories" },
+    "lead":         { "model": "claude-opus-5-6",   "effort": "medium", "who": "Maia; the Archon of a polis without repositories" },
+    "builder":      { "model": "claude-opus-5-6",   "effort": "high",   "who": "Tekton, the main application builder of a polis" },
+    "specialist":   { "model": "claude-opus-5-6",   "effort": "medium", "who": "Rhetor, Phylax" },
+    "designer":     { "model": "claude-sonnet-5-6", "effort": "high",   "who": "Zographos, the designer" },
+    "doer-code":    { "model": "claude-sonnet-5-6", "effort": "high",   "who": "Daedalus; Porthmeus" },
+    "doer":         { "model": "claude-sonnet-5-6", "effort": "medium", "who": "Zetetes; any other helper" },
+    "tester":       { "model": "claude-sonnet-5-6", "effort": "medium", "who": "every Elenchos" },
+    "api-key":      { "model": "claude-sonnet-5-6", "effort": "low",    "who": "any agent that runs on an API key instead of the subscription" }
   }
 }

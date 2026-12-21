@@ -60,13 +60,13 @@ ROLES = {"orchestrator": "Nous", "lead": "Archon", "builder": "Tekton", "integra
 def project_team(code, title):
     """A project: its lead and the six builders, as the project templates create them."""
     rows = [
-        ("archon", "Archon", "Opus 5.5", "archon", "high"),
-        ("tekton", "Tekton", "Opus 5.5", "helper", "high"),
-        ("porthmeus", "Porthmeus", "Sonnet 5.5", "helper", "medium"),
-        ("zographos", "Zographos", "Sonnet 5.5", "helper", "medium"),
-        ("rhetor", "Rhetor", "Sonnet 5.5", "helper", "low"),
-        ("phylax", "Phylax", "Opus 5.5", "helper", "high"),
-        ("elenchos", "Elenchos", "Sonnet 5.5", "helper", "medium"),
+        ("archon", "Archon", "Opus 5.6", "archon", "high"),
+        ("tekton", "Tekton", "Opus 5.6", "helper", "high"),
+        ("porthmeus", "Porthmeus", "Sonnet 5.6", "helper", "medium"),
+        ("zographos", "Zographos", "Sonnet 5.6", "helper", "medium"),
+        ("rhetor", "Rhetor", "Sonnet 5.6", "helper", "low"),
+        ("phylax", "Phylax", "Opus 5.6", "helper", "high"),
+        ("elenchos", "Elenchos", "Sonnet 5.6", "helper", "medium"),
     ]
     return [dict(id="ag-%s-%s" % (code, key), name=name, project=title, model=model, role=role, effort=effort,
                  billing=SUB, folder="%s-%s" % (code, key)) for key, name, model, role, effort in rows]
@@ -74,15 +74,15 @@ def project_team(code, title):
 
 AGENTS = [
     dict(id="owner", name="You", project=None, model=None, role="owner"),
-    dict(id="ag-iris", name="Iris", project=None, model="Opus 5.5", role="personal", effort="medium", billing=SUB,
+    dict(id="ag-iris", name="Iris", project=None, model="Opus 5.6", role="personal", effort="medium", billing=SUB,
          folder="main"),
-    dict(id="ag-nous", name="Nous", project=None, model="Fable 5.2", role="manager", effort="high", billing=SUB,
+    dict(id="ag-nous", name="Nous", project=None, model="Opus 5.6", role="manager", effort="high", billing=SUB,
          folder="orchestrator"),
-    dict(id="ag-xenia", name="Xenia", project=None, model="Sonnet 5.5", role="people", effort="low", billing=API,
+    dict(id="ag-xenia", name="Xenia", project=None, model="Sonnet 5.6", role="people", effort="low", billing=API,
          folder="front-desk"),
-    dict(id="ag-metis", name="Metis", project=None, model="Opus 5.5", role="lead", effort="high", billing=SUB,
+    dict(id="ag-metis", name="Metis", project=None, model="Opus 5.6", role="lead", effort="high", billing=SUB,
          folder="research-lead"),
-    dict(id="ag-skopos", name="Skopos", project=None, model="Sonnet 5.5", role="member", effort="medium", billing=SUB,
+    dict(id="ag-skopos", name="Skopos", project=None, model="Sonnet 5.6", role="member", effort="medium", billing=SUB,
          folder="researcher"),
 ] + project_team("orbit", ORBIT) + project_team("field-app", FIELD)
 
@@ -208,7 +208,7 @@ EDGE_FEED = [
     "No access to the API, token: ***",
 ]
 
-MODEL_COST = {"Opus 5.5": 1.0, "Fable 5.2": 1.4, "Sonnet 5.5": 0.35}
+MODEL_COST = {"Opus 5.6": 1.0, "Sonnet 5.6": 0.35}
 
 CHAT_SEED = [
     ("owner", "Good morning. What is on the plate today?"),
@@ -615,11 +615,10 @@ class Sim:
 
 def cost_block(label, scale, rng, start):
     sub = [
-        {"model": "Opus 5.5", "usd": round(rng.uniform(4, 9) * scale, 2), "requests": int(rng.randint(80, 160) * scale)},
-        {"model": "Fable 5.2", "usd": round(rng.uniform(2, 5) * scale, 2), "requests": int(rng.randint(20, 60) * scale)},
-        {"model": "Sonnet 5.5", "usd": round(rng.uniform(1, 3) * scale, 2), "requests": int(rng.randint(60, 180) * scale)},
+        {"model": "Opus 5.6", "usd": round(rng.uniform(4, 9) * scale, 2), "requests": int(rng.randint(80, 160) * scale)},
+        {"model": "Sonnet 5.6", "usd": round(rng.uniform(1, 3) * scale, 2), "requests": int(rng.randint(60, 180) * scale)},
     ]
-    api = [{"model": "Sonnet 5.5", "usd": round(rng.uniform(0.2, 0.8) * scale, 2),
+    api = [{"model": "Sonnet 5.6", "usd": round(rng.uniform(0.2, 0.8) * scale, 2),
             "requests": int(rng.randint(10, 40) * scale)}]
     total = sum(x["usd"] for x in sub) + sum(x["usd"] for x in api)
     projects = [

@@ -35,7 +35,7 @@
     "minTokens": 60000
   },
   "prices": {
-    "claude-opus-5-5": {
+    "claude-opus-5-6": {
       "input": 4,
       "output": 20,
       "cache_read": 0.2,
