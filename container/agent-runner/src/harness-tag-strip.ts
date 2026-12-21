@@ -6,9 +6,13 @@
  * tag attributes and whitespace/newlines allowed — anchored to the END of the
  * string only, so legitimate content that *discusses* these tags mid-text is
  * never touched.
+ *
+ * The attribute part is one whitespace then anything but angle brackets: the earlier
+ * `\s+[^<>]*?\s*` let three parts take the same spaces, which backtracked exponentially
+ * on text like many `<invoke ` repeats without a closing `>` (CodeQL js/redos).
  */
 const TRAILING_HARNESS_TAGS_RE =
-  /(?:\s*<\/?(?:parameter|invoke|function_calls|function_results|dispatch)(?:\s+[^<>]*?)?\s*>)+\s*$/i;
+  /(?:\s*<\/?(?:parameter|invoke|function_calls|function_results|dispatch)(?:\s[^<>]*)?>)+\s*$/i;
 
 /**
  * Remove a trailing run of orphan opening or closing harness tags from text
